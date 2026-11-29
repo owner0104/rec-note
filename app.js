@@ -1,7 +1,7 @@
 /* REC NOTE v5 — 外部AIなし：iPhone標準の音声認識でリアルタイム文字起こし ＋ 端末内で議事録を自動整理 */
 const DB = 'rec-note-db', STORE = 'recordings';
 let db, recorder, chunks = [], startedAt = 0, elapsed = 0, tick = null, selected = null, stream = null, wakeLock = null;
-let rec = null, recActive = false, lines = [], interim = '';
+let rec = null, recActive = false, lines = [], interim = '', audioFrom = 0;
 const $ = id => document.getElementById(id);
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 
@@ -107,13 +107,12 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 function savePrefs() { try { localStorage.setItem('rec-note-mode', JSON.stringify({ a: $('saveAudio').checked, t: $('liveText').checked })); } catch (e) {} }
 function loadPrefs() {
   let p = null; try { p = JSON.parse(localStorage.getItem('rec-note-mode')); } catch (e) {}
-  // iPhoneでは「録音」と「文字起こし」がマイクを取り合うことがあるため、初期値は文字起こしのみ
-  if (!p) p = { a: !IOS || !SR, t: !!SR };
+    if (!p) p = { a: true, t: !!SR };
   $('saveAudio').checked = p.a; $('liveText').checked = p.t && !!SR;
 }
 function setRecordingUI(on) {
   $('recordBtn').disabled = on; $('pauseBtn').disabled = !on; $('stopBtn').disabled = !on;
-  $('saveAudio').disabled = on; $('liveText').disabled = on || !SR;
+  $('liveText').disabled = !SR; // 録音中もオン・オフを切り替えられる
   $('status').classList.toggle('live', on); $('meter').classList.toggle('active', on);
   if (!on) $('pauseBtn').textContent = '一時停止';
 }
@@ -121,12 +120,12 @@ function setRecordingUI(on) {
 function start() {
   const wantAudio = $('saveAudio').checked, wantText = $('liveText').checked && !!SR;
   if (!wantAudio && !wantText) { alert('「音声を保存」か「同時に文字起こし」のどちらかをオンにしてください。'); return; }
-  lines = []; interim = ''; elapsed = 0; recorder = null; stream = null; chunks = [];
+  lines = []; interim = ''; elapsed = 0; recorder = null; stream = null; chunks = []; audioFrom = 0;
   // 1) 文字起こしはタップ直後に開始（iPhoneはタップ操作の中でないと開始できない）
   if (wantText) startRecognition(); else srInfo('');
   // 2) 画面を録音中にする（ここで先に切り替え、ボタンが必ず効くようにする）
   startedAt = Date.now();
-  $('live').classList.toggle('hidden', !wantText); liveRender();
+  $('live').classList.toggle('hidden', !SR); liveRender();
   $('status').textContent = '録音中'; setRecordingUI(true);
   clearInterval(tick); tick = setInterval(setTime, 250);
   lockScreenAwake();
@@ -153,7 +152,7 @@ function pause() {
       $('pauseBtn').textContent = '再開'; $('status').textContent = '一時停止'; $('meter').classList.remove('active'); srInfo('一時停止中');
     } else {
       if ($('liveText').checked && SR) startRecognition();
-      try { if (recorder && recorder.state === 'paused') recorder.resume(); } catch (e) {}
+      try { if ($('saveAudio').checked) { if (recorder && recorder.state === 'paused') recorder.resume(); else if (!recorder) { audioFrom = nowSec(); startAudio(); } } } catch (e) {}
       startedAt = Date.now(); $('pauseBtn').textContent = '一時停止'; $('status').textContent = '録音中'; $('meter').classList.add('active');
     }
     setTime();
@@ -179,7 +178,7 @@ async function stop() {
     if (interim) { lines.push({ t: elapsed, text: interim }); interim = ''; }
     const transcript = lines.map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
     const title = $('recordTitle').value.trim() || `録音 ${new Date().toLocaleString('ja-JP')}`;
-    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, transcript };
+    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, transcript };
     await put(item);
     elapsed = 0; setTime(); $('live').classList.add('hidden');
     $('status').textContent = '保存済み'; $('recordTitle').value = '';
@@ -195,6 +194,7 @@ async function showDetail(id) {
   if ($('player').src) URL.revokeObjectURL($('player').src);
   if (item.audio) { $('player').src = URL.createObjectURL(item.audio); $('player').classList.remove('hidden'); $('exportAudio').disabled = false; }
   else { $('player').removeAttribute('src'); $('player').classList.add('hidden'); $('exportAudio').disabled = true; }
+  $('audioNote').textContent = item.audio ? (item.audioFrom ? `※音声は録音開始から ${mmss(item.audioFrom)} の時点から保存されています（文字起こしの時刻とずれます）。` : '') : '音声は保存されていません（文字起こしのみ）。';
   $('detail').classList.remove('hidden'); $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 async function saveCurrent(fields) { const item = await get(selected); Object.assign(item, fields); await put(item); await render(); return item; }
@@ -297,7 +297,24 @@ $('exportText').onclick = async () => { const item = await get(selected); downlo
 $('exportAudio').onclick = async () => { const item = await get(selected); if (item.audio) download(item.audio, `${safe(item.title)}.${extOf(item.audio.type)}`); };
 
 loadPrefs();
-$('saveAudio').onchange = $('liveText').onchange = savePrefs;
+const isRecording = () => !$('stopBtn').disabled;
+const isPaused = () => $('pauseBtn').textContent === '再開';
+// 録音の途中で「音声を保存」をオン・オフ
+$('saveAudio').onchange = () => {
+  savePrefs();
+  if (!isRecording()) return;
+  if ($('saveAudio').checked) {
+    if (!recorder) { audioFrom = nowSec(); startAudio(); }
+    else if (recorder.state === 'paused' && !isPaused()) { try { recorder.resume(); } catch (e) {} }
+  } else if (recorder && recorder.state === 'recording') { try { recorder.pause(); } catch (e) {} }
+};
+// 録音の途中で「同時に文字起こし」をオン・オフ
+$('liveText').onchange = () => {
+  savePrefs();
+  if (!isRecording() || isPaused()) return;
+  if ($('liveText').checked) { startRecognition(); $('live').classList.remove('hidden'); liveRender(); }
+  else { stopRecognition(); srInfo('文字起こしを停止中'); }
+};
 if (!SR) {
   $('liveText').disabled = true;
   $('srNote').textContent = 'このブラウザは音声認識に対応していません。iPhoneのSafariで開いてください。';
