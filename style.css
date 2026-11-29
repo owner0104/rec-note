@@ -10,3 +10,7 @@
 .detail .row button{flex:1 1 22%;min-width:80px;white-space:nowrap}.hidden{display:none!important}
 header{top:0;height:auto;min-height:76px;padding-top:env(safe-area-inset-top)}body{padding-top:0}
 .livestate.warn{color:#ffc28a;text-align:left;line-height:1.6;font-size:11px}
+.filebtn{display:block;text-align:center;border:1px dashed #354960;border-radius:10px;padding:14px;font-size:13px;color:#b6c4d5;cursor:pointer}.filebtn input{display:none}.filebtn.primaryfile{border:1px solid var(--accent);color:var(--accent);font-weight:700}
+.settings details summary{cursor:pointer;font-size:13px;color:var(--blue);padding:4px 0}.settings .row{margin-top:12px}.settings .row button{flex:1}
+.aibox{border:1px solid #2f5e57;background:#0f2a2a55;border-radius:14px;padding:14px;margin:4px 0 10px}.aibox .row{margin-top:9px}
+.progress{font-size:12px;color:var(--accent);margin:10px 0 0;line-height:1.6}.progress.err{color:#ffc28a}.progress.busy::before{content:"";display:inline-block;width:10px;height:10px;margin-right:8px;border:2px solid var(--accent);border-top-color:transparent;border-radius:50%;animation:spin .8s linear infinite;vertical-align:-1px}@keyframes spin{to{transform:rotate(360deg)}}

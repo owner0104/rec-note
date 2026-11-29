@@ -195,6 +195,7 @@ async function showDetail(id) {
   if (item.audio) { $('player').src = URL.createObjectURL(item.audio); $('player').classList.remove('hidden'); $('exportAudio').disabled = false; }
   else { $('player').removeAttribute('src'); $('player').classList.add('hidden'); $('exportAudio').disabled = true; }
   $('audioNote').textContent = item.audio ? (item.audioFrom ? `※音声は録音開始から ${mmss(item.audioFrom)} の時点から保存されています（文字起こしの時刻とずれます）。` : '') : '音声は保存されていません（文字起こしのみ）。';
+  setProgress('', 'done'); $('gmTranscribe').disabled = $('gmAll').disabled = !item.audio;
   $('detail').classList.remove('hidden'); $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 async function saveCurrent(fields) { const item = await get(selected); Object.assign(item, fields); await put(item); await render(); return item; }
@@ -259,6 +260,166 @@ ${bullet(num)}
   await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: $('minutes').value });
 }
 
+/* ---------- Gemini（録音済み音声の文字起こし・議事録） ---------- */
+const DEFAULT_GLOSSARY = 'オフィス移転、内装工事、レイアウト、ゾーニング、什器、造作、OAフロア、天井、照明、空調、電気設備、LAN配線、セキュリティ、入退室管理、会議室、執務室、エントランス、受付、フリーアドレス、ABW、見積、工程表、施工、原状回復、B工事、C工事、ビル管理会社、総務、ファシリティ';
+const GM_KEY = 'rec-note-gemini';
+const GM_BASE = 'https://generativelanguage.googleapis.com';
+const INLINE_MAX = 14 * 1024 * 1024; // これより大きい音声はFiles APIでアップロード
+function gmSettings() { let s = {}; try { s = JSON.parse(localStorage.getItem(GM_KEY) || '{}'); } catch (e) {} return Object.assign({ apiKey: '', model: 'gemini-3.8-flash', glossary: DEFAULT_GLOSSARY }, s); }
+function gmSave(s) { try { localStorage.setItem(GM_KEY, JSON.stringify(s)); } catch (e) {} }
+function setProgress(msg, mode = 'busy') { const p = $('aiProgress'); p.textContent = msg; p.className = 'progress' + (msg ? '' : ' hidden') + (mode === 'busy' ? ' busy' : mode === 'err' ? ' err' : ''); }
+function lockAI(on) { ['gmAll', 'gmTranscribe', 'gmMinutes'].forEach(id => $(id).disabled = on); }
+function needKey() { const s = gmSettings(); if (!s.apiKey) { alert('先に「Gemini設定」でAPIキーを登録してください。'); $('settingsBox').open = true; $('settings').scrollIntoView({ behavior: 'smooth' }); return null; } return s; }
+function audioMime(blob, name = '') {
+  const t = (blob.type || '').toLowerCase(), n = name.toLowerCase();
+  if (t.includes('mp4') || t.includes('m4a') || n.endsWith('.m4a')) return 'audio/m4a';
+  if (t.includes('mpeg') || t.includes('mp3') || n.endsWith('.mp3')) return 'audio/mp3';
+  if (t.includes('wav') || n.endsWith('.wav')) return 'audio/wav';
+  if (t.includes('aac') || n.endsWith('.aac')) return 'audio/aac';
+  if (t.includes('ogg')) return 'audio/ogg';
+  if (t.includes('webm')) return 'audio/webm';
+  return 'audio/m4a';
+}
+function toBase64(blob) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(blob); }); }
+async function gmError(r) {
+  let m = `${r.status}`; try { const j = await r.json(); m = (j.error && j.error.message) || m; } catch (e) {}
+  if (r.status === 400 && /API key/i.test(m)) return new Error('APIキーが正しくありません。Gemini設定を確認してください。');
+  if (r.status === 403) return new Error('APIキーに権限がありません（403）。キーを作り直してください。');
+  if (r.status === 404) return new Error('モデル名が見つかりません（404）。Gemini設定のモデルを「gemini-3.8-flash」などに変えてください。');
+  if (r.status === 429) return new Error('無料枠の回数上限に達しました（429）。しばらく待ってから再実行してください。');
+  return new Error(m);
+}
+async function uploadFile(s, blob, mime) {
+  const start = await fetch(`${GM_BASE}/upload/v1beta/files`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': s.apiKey, 'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start', 'X-Goog-Upload-Header-Content-Length': String(blob.size), 'X-Goog-Upload-Header-Content-Type': mime, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ file: { display_name: 'REC NOTE audio' } })
+  });
+  if (!start.ok) throw await gmError(start);
+  const url = start.headers.get('x-goog-upload-url');
+  if (!url) throw new Error('アップロード先を取得できませんでした。音声を短く分けて（14MB以下）試してください。');
+  const up = await fetch(url, { method: 'POST', headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' }, body: blob });
+  if (!up.ok) throw await gmError(up);
+  let file = (await up.json()).file;
+  for (let i = 0; i < 60 && file.state && file.state !== 'ACTIVE'; i++) { // 音声の処理完了を待つ
+    if (file.state === 'FAILED') throw new Error('Gemini側で音声の処理に失敗しました。');
+    await new Promise(r => setTimeout(r, 3000));
+    const g = await fetch(`${GM_BASE}/v1beta/${file.name}`, { headers: { 'x-goog-api-key': s.apiKey } });
+    if (!g.ok) throw await gmError(g);
+    file = await g.json();
+  }
+  return file;
+}
+async function gmGenerate(s, parts, system) {
+  const r = await fetch(`${GM_BASE}/v1beta/models/${encodeURIComponent(s.model)}:generateContent`, {
+    method: 'POST', headers: { 'x-goog-api-key': s.apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.2, maxOutputTokens: 65536 } })
+  });
+  if (!r.ok) throw await gmError(r);
+  const j = await r.json(), c = (j.candidates || [])[0];
+  if (!c) throw new Error('AIから回答がありませんでした。' + ((j.promptFeedback && j.promptFeedback.blockReason) || ''));
+  const text = ((c.content && c.content.parts) || []).map(p => p.text || '').join('').trim();
+  return { text, cut: c.finishReason === 'MAX_TOKENS' };
+}
+
+const TRANSCRIBE_SYSTEM = `あなたは日本語の会議・商談音声の文字起こし担当です。
+- 話された内容を、省略や要約をせずに最初から最後まで書き起こす。
+- 「えー」「あのー」などのつなぎ言葉と言い直しは取り除き、読みやすい文に整える。意味は変えない。
+- 話者が替わるたびに改行し、行頭に [分:秒] と「話者A：」「話者B：」を付ける。名前が会話から分かる場合は名前を使う。
+- 聞き取れない箇所は「（聞き取れず）」、自信のない語は「（要確認）」を付ける。
+- 句読点を付ける。数字・金額・日付は算用数字で書く。
+- 文字起こし以外の説明や前置きは書かない。`;
+const MINUTES_SYSTEM = `あなたはオフィス内装・移転プロジェクトの議事録作成担当です。会議・商談の文字起こしから、社内共有とお客様への確認にそのまま使える議事録を日本語で作成します。
+厳守事項
+- 文字起こしにない事実・数字・日付・決定を作らない。推測で補わない。
+- 聞き取り誤りと思われる語、意味が曖昧な箇所は「（要確認）」と付ける。
+- 金額・数量・寸法・日付・期限・社名・人名は省略せず正確に拾う。
+- 文は短く具体的に。抽象的な言い回しや誇張は使わない。
+- マークダウン記号（#、**）は使わず、次の書式のプレーンテキストで出力する。
+書式
+【議事録】
+件名：
+日時：
+参加者：
+
+■ 要旨
+（3〜5行）
+
+■ 決定事項
+・
+
+■ TODO
+・内容／担当／期限（不明なら「未定」）
+
+■ 未決事項・確認事項
+・
+
+■ 次回予定
+・
+
+■ 数値・条件メモ
+・（金額、面積、席数、工期、日程など）`;
+
+async function gmTranscribe() {
+  const s = needKey(); if (!s) return false;
+  const item = await get(selected);
+  if (!item.audio) { alert('この記録には音声がありません。'); return false; }
+  if ($('transcript').value.trim() && !confirm('今の文字起こしを、Geminiの文字起こしで置き換えます。よろしいですか？')) return false;
+  lockAI(true);
+  try {
+    const mime = audioMime(item.audio, item.fileName || '');
+    let audioPart;
+    if (item.audio.size <= INLINE_MAX) {
+      setProgress('音声を準備しています…');
+      audioPart = { inlineData: { mimeType: mime, data: await toBase64(item.audio) } };
+    } else {
+      setProgress(`音声をアップロードしています…（${(item.audio.size / 1048576).toFixed(0)}MB）`);
+      const f = await uploadFile(s, item.audio, mime);
+      audioPart = { fileData: { mimeType: f.mimeType || mime, fileUri: f.uri } };
+    }
+    setProgress('Geminiが文字起こし中です…（1時間の音声で数分かかります）');
+    const prompt = `この音声を文字起こししてください。\n用語集（表記の参考）：${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
+    const { text, cut } = await gmGenerate(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM);
+    if (!text) throw new Error('文字起こしが空でした。音声に声が入っているか確認してください。');
+    $('transcript').value = text;
+    await saveCurrent({ transcript: text });
+    setProgress(cut ? '文字起こしが長すぎて途中で切れました。音声を短く分けて読み込んでください。' : '文字起こしが完了しました。', cut ? 'err' : 'done');
+    return !cut;
+  } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
+  finally { lockAI(false); }
+}
+async function gmMinutes() {
+  const s = needKey(); if (!s) return false;
+  const text = $('transcript').value.trim();
+  if (!text) { alert('先に文字起こしを作成してください。'); return false; }
+  if ($('minutes').value.trim() && !confirm('今の議事録を上書きします。よろしいですか？')) return false;
+  lockAI(true); setProgress('Geminiが議事録を作成中です…');
+  try {
+    const item = await get(selected);
+    const user = `件名：${item.title}\n日時：${new Date(item.created).toLocaleString('ja-JP')}\n参加者メモ：${$('speakerMap').value.trim() || '未設定'}\n\n文字起こし：\n${text}`;
+    const { text: out } = await gmGenerate(s, [{ text: user }], MINUTES_SYSTEM);
+    $('minutes').value = out;
+    await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: out });
+    setProgress('議事録が完成しました。金額・日付・固有名詞を確認してから共有してください。', 'done');
+    return true;
+  } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
+  finally { lockAI(false); }
+}
+async function gmAll() { if (await gmTranscribe()) await gmMinutes(); }
+
+/* ---------- 音声ファイルの読み込み（ボイスメモ等） ---------- */
+function getDuration(blob) {
+  return new Promise(res => { const a = new Audio(), u = URL.createObjectURL(blob); let done = false; const fin = d => { if (done) return; done = true; URL.revokeObjectURL(u); res(d); }; a.preload = 'metadata'; a.onloadedmetadata = () => fin(isFinite(a.duration) ? a.duration : 0); a.onerror = () => fin(0); setTimeout(() => fin(0), 5000); a.src = u; });
+}
+async function importAudio(file) {
+  if (!file) return;
+  const duration = await getDuration(file);
+  const item = { id: crypto.randomUUID(), title: file.name.replace(/\.[^.]+$/, ''), fileName: file.name, created: file.lastModified || Date.now(), duration: Math.round(duration), audio: new Blob([file], { type: file.type || audioMime(file, file.name) }), transcript: '' };
+  await put(item); await render(); await showDetail(item.id);
+  setProgress('読み込みました。「Geminiで文字起こし＋議事録を作成」を押してください。', 'done');
+}
+function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
+
 /* ---------- Claudeアプリで清書する用のコピー ---------- */
 async function copyForClaude() {
   const text = $('transcript').value.trim(); if (!text) return alert('文字起こしがありません。');
@@ -297,6 +458,12 @@ $('exportText').onclick = async () => { const item = await get(selected); downlo
 $('exportAudio').onclick = async () => { const item = await get(selected); if (item.audio) download(item.audio, `${safe(item.title)}.${extOf(item.audio.type)}`); };
 
 loadPrefs();
+fillSettings();
+$('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
+$('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
+$('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim() }); fillSettings(); alert('Gemini設定を保存しました。'); };
+$('clearKey').onclick = () => { if (!confirm('APIキーをこの端末から削除しますか？')) return; const s = gmSettings(); s.apiKey = ''; gmSave(s); fillSettings(); };
+$('resetGlossary').onclick = () => { $('glossary').value = DEFAULT_GLOSSARY; };
 const isRecording = () => !$('stopBtn').disabled;
 const isPaused = () => $('pauseBtn').textContent === '再開';
 // 録音の途中で「音声を保存」をオン・オフ
