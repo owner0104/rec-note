@@ -8,7 +8,8 @@ const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 /* ---------- IndexedDB ---------- */
 function openDB() { return new Promise((res, rej) => { const r = indexedDB.open(DB, 1); r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: 'id' }); r.onsuccess = () => { db = r.result; res(db); }; r.onerror = () => rej(r.error); }); }
 function tx(mode = 'readonly') { return db.transaction(STORE, mode).objectStore(STORE); }
-function all() { return new Promise((res, rej) => { const r = tx().getAll(); r.onsuccess = () => res(r.result.sort((a, b) => b.created - a.created)); r.onerror = () => rej(r.error); }); }
+function allRaw() { return new Promise((res, rej) => { const r = tx().getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+async function all() { return (await allRaw()).filter(x => !x.kind).sort((a, b) => b.created - a.created); } // 自動保存の途中データは一覧に出さない
 function put(item) { return new Promise((res, rej) => { const r = tx('readwrite').put(item); r.onsuccess = res; r.onerror = () => rej(r.error); }); }
 function get(id) { return new Promise((res, rej) => { const r = tx().get(id); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 function del(id) { return new Promise((res, rej) => { const r = tx('readwrite').delete(id); r.onsuccess = res; r.onerror = () => rej(r.error); }); }
@@ -144,6 +145,7 @@ function start() {
   $('live').classList.toggle('hidden', !SR); liveRender();
   $('status').textContent = '録音中'; setRecordingUI(true);
   clearInterval(tick); tick = setInterval(setTime, 250);
+  startDraft();
   lockScreenAwake();
   // 3) 音声の保存は後から開始（失敗しても文字起こしは続ける）
   if (wantAudio) startAudio();
@@ -186,7 +188,7 @@ function stopRecorder() {
 }
 async function stop() {
   elapsed = nowSec(); startedAt = 0;
-  stopRecognition(); clearInterval(tick); releaseWake(); closeLiveBoost();
+  stopRecognition(); clearInterval(tick); clearInterval(autosaveTimer); releaseWake(); closeLiveBoost();
   setRecordingUI(false); $('status').textContent = '保存中…'; srInfo('');
   try {
     const audio = await stopRecorder();
@@ -198,12 +200,111 @@ async function stop() {
     closeLiveBoost();
     const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, liveTranscript: transcript, transcript };
     await put(item);
+    await finishDraft(); // 正常に保存できたので自動保存の途中データは消す
     elapsed = 0; setTime(); $('live').classList.add('hidden');
     $('status').textContent = '保存済み'; $('recordTitle').value = '';
     await render(); await showDetail(item.id);
     // 録音後にGeminiで小さな声まで拾い直す（APIキー登録済み・音声あり・設定オンのとき）
     if (audio && !item.audioFrom && $('autoGemini').checked && gmSettings().apiKey) gmTranscribe({ auto: true });
-  } catch (e) { $('status').textContent = '保存エラー'; alert('保存でエラーが起きました：' + e.message); }
+  } catch (e) { $('status').textContent = '保存エラー'; alert('保存でエラーが起きました。自動保存されたところまでは、次に開いたとき復元できます。\n' + e.message); }
+}
+
+/* ---------- 録音中の自動保存（1分ごと＋画面を離れたとき） ---------- */
+// 録音データを1分ぶんずつ端末に書き込んでおき、Safariが落ちても次に開いたとき復元できるようにする。
+let draftId = null, draftCreated = 0, savedChunks = 0, partNo = 0, autosaveTimer = null, autosaving = false;
+function startDraft() {
+  draftId = 'draft-' + crypto.randomUUID(); draftCreated = Date.now(); savedChunks = 0; partNo = 0;
+  clearInterval(autosaveTimer); autosaveTimer = setInterval(autosave, 60000);
+}
+async function autosave() {
+  if (!draftId || autosaving) return; autosaving = true;
+  try {
+    const fresh = chunks.slice(savedChunks);
+    if (fresh.length) {
+      await put({ id: `${draftId}-part-${String(partNo).padStart(5, '0')}`, kind: 'part', draft: draftId, n: partNo, blob: new Blob(fresh, { type: (recorder && recorder.mimeType) || 'audio/mp4' }) });
+      partNo++; savedChunks += fresh.length;
+    }
+    await put({ id: draftId, kind: 'draft', title: $('recordTitle').value.trim() || `録音 ${new Date(draftCreated).toLocaleString('ja-JP')}`, created: draftCreated, duration: Math.round(nowSec()), lines: lines.slice(), audioFrom: Math.round(audioFrom), parts: partNo, savedAt: Date.now() });
+    srInfo($('liveState').classList.contains('warn') ? $('liveState').textContent : `自動保存 ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`);
+  } catch (e) {} finally { autosaving = false; }
+}
+async function removeDraft(id) {
+  const keys = await new Promise(res => { const r = tx().getAllKeys(); r.onsuccess = () => res(r.result); r.onerror = () => res([]); });
+  for (const k of keys) if (k === id || String(k).startsWith(id + '-part-')) await del(k);
+}
+async function finishDraft() { clearInterval(autosaveTimer); autosaveTimer = null; const id = draftId; draftId = null; if (id) await removeDraft(id); }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') autosave(); });
+window.addEventListener('pagehide', () => autosave());
+// 起動時：途中で終わった録音があれば復元
+async function recoverDrafts() {
+  const raw = await allRaw();
+  for (const d of raw.filter(x => x.kind === 'draft')) {
+    const parts = raw.filter(x => x.kind === 'part' && x.draft === d.id).sort((a, b) => a.n - b.n);
+    const min = Math.max(1, Math.round((d.duration || 0) / 60));
+    if (confirm(`前回の録音「${d.title}」（約${min}分）が、保存されないまま終わっています。\n自動保存されたところまで復元しますか？`)) {
+      const audio = parts.length ? new Blob(parts.map(p => p.blob), { type: parts[0].blob.type || 'audio/mp4' }) : null;
+      const transcript = (d.lines || []).map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
+      await put({ id: crypto.randomUUID(), title: d.title + '（復元）', created: d.created, duration: d.duration || 0, audio, audioFrom: d.audioFrom || 0, liveTranscript: transcript, transcript });
+      await removeDraft(d.id);
+      alert('復元しました。録音ライブラリに「（復元）」として入っています。');
+    } else if (confirm('復元しない場合、この途中の録音は削除します。削除してよろしいですか？\n（「キャンセル」で次回また確認します）')) await removeDraft(d.id);
+  }
+}
+
+/* ---------- まとめてバックアップ・復元 ---------- */
+// 形式：先頭8バイト「RECNOTE1」＋4バイトの見出し長＋見出し（JSON）＋音声データを順に連結した1ファイル
+const BK_MAGIC = 'RECNOTE1', BK_KEY = 'rec-note-lastbackup';
+let bkFile = null;
+function lastBackup() { try { return +localStorage.getItem(BK_KEY) || 0; } catch (e) { return 0; } }
+async function renderBackupState() {
+  const t = lastBackup(), n = (await all()).length, el = $('backupState');
+  if (!t) { el.textContent = n ? '未実施' : '—'; el.classList.toggle('warnpill', n > 0); return; }
+  const days = Math.floor((Date.now() - t) / 864e5);
+  el.textContent = days === 0 ? '今日' : `${days}日前`;
+  el.classList.toggle('warnpill', days >= 5 && n > 0);
+}
+async function makeBackup() {
+  const items = await all();
+  if (!items.length) return alert('バックアップする録音がありません。');
+  const withAudio = $('bkAudio').checked, metas = [], blobs = []; let off = 0, audioBytes = 0;
+  for (const it of items) {
+    const m = Object.assign({}, it); delete m.audio; delete m.gmFile; delete m.gmSegs; delete m.gmPart;
+    if (withAudio && it.audio) { m.audioRef = { offset: off, size: it.audio.size, type: it.audio.type }; blobs.push(it.audio); off += it.audio.size; audioBytes += it.audio.size; }
+    metas.push(m);
+  }
+  const head = new TextEncoder().encode(JSON.stringify({ app: 'REC NOTE', format: 1, exported: Date.now(), items: metas }));
+  const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, head.length);
+  const d = new Date(), stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+  bkFile = new File([new TextEncoder().encode(BK_MAGIC), len, head, ...blobs], `RECNOTE_backup_${stamp}.recnote`, { type: 'application/octet-stream' });
+  $('bkInfo').textContent = `${items.length}件（${withAudio ? '音声あり' : '文字のみ'}・${(bkFile.size / 1048576).toFixed(1)}MB）のバックアップを用意しました。下のボタンで「"ファイル"に保存」→「iCloud Drive」を選んでください。`;
+  $('bkReady').classList.remove('hidden');
+}
+async function saveBackup() {
+  if (!bkFile) return;
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [bkFile] })) await navigator.share({ files: [bkFile], title: 'REC NOTE バックアップ' });
+    else download(bkFile, bkFile.name);
+    try { localStorage.setItem(BK_KEY, String(Date.now())); } catch (e) {}
+    $('bkReady').classList.add('hidden'); bkFile = null; renderBackupState();
+  } catch (e) { if (e.name !== 'AbortError') { download(bkFile, bkFile.name); try { localStorage.setItem(BK_KEY, String(Date.now())); } catch (e2) {} renderBackupState(); } }
+}
+async function restoreBackup(file) {
+  if (!file) return;
+  try {
+    const top = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    if (new TextDecoder().decode(top.subarray(0, 8)) !== BK_MAGIC) throw new Error('REC NOTEのバックアップファイルではありません。');
+    const len = new DataView(top.buffer).getUint32(8), base = 12 + len;
+    const head = JSON.parse(await file.slice(12, base).text());
+    let added = 0, skipped = 0;
+    for (const m of head.items || []) {
+      if (await get(m.id)) { skipped++; continue; }
+      const it = Object.assign({}, m); delete it.audioRef;
+      if (m.audioRef) it.audio = new Blob([await file.slice(base + m.audioRef.offset, base + m.audioRef.offset + m.audioRef.size).arrayBuffer()], { type: m.audioRef.type || 'audio/mp4' });
+      await put(it); added++;
+    }
+    await render(); renderBackupState();
+    alert(`復元しました。追加 ${added}件${skipped ? `、すでにあるためスキップ ${skipped}件` : ''}`);
+  } catch (e) { alert('復元できませんでした：' + e.message); }
 }
 
 /* ---------- 詳細 ---------- */
@@ -762,6 +863,8 @@ loadPrefs();
 fillSettings();
 $('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
 $('restoreLive').onclick = async () => { const it = await get(selected); if (!confirm('録音中の文字起こし（iPhone標準）に戻しますか？今の文字起こしは消えます。')) return; $('transcript').value = it.liveTranscript; await saveCurrent({ transcript: it.liveTranscript }); $('restoreLive').classList.add('hidden'); };
+$('bkMake').onclick = makeBackup; $('bkSave').onclick = saveBackup;
+$('bkRestore').onchange = e => { restoreBackup(e.target.files[0]); e.target.value = ''; };
 $('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
 $('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim(), fixes: $('fixes').value.trim(), boost: $('boost').checked }); fillSettings(); alert('設定を保存しました。'); };
 $('clearKey').onclick = () => { if (!confirm('APIキーをこの端末から削除しますか？')) return; const s = gmSettings(); s.apiKey = ''; gmSave(s); fillSettings(); };
@@ -802,5 +905,5 @@ if (!SR) {
   $('srNote').textContent = 'ホーム画面から起動したときは、iPhoneの仕様で文字起こしが動かない場合があります。文字が出ないときはSafariで同じURLを開いて使ってください（ホーム画面版とSafari版では保存データが別になります）。';
   $('srNote').classList.add('warn');
 }
-openDB().then(render).catch(e => alert('ローカルデータベースを開けませんでした: ' + e.message));
+openDB().then(async () => { await recoverDrafts(); await render(); renderBackupState(); }).catch(e => alert('ローカルデータベースを開けませんでした: ' + e.message));
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));

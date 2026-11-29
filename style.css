@@ -22,3 +22,5 @@ html,body{overflow-x:hidden}*{min-width:0}.fixrow input{min-width:0;width:0}
 .pbar.indet i{width:35%!important;position:absolute;animation:indet 1.4s ease-in-out infinite}@keyframes indet{0%{left:-35%}100%{left:100%}}
 .checkline{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#b6c4d5;margin:14px 0 4px;line-height:1.5}.checkline input{width:auto;margin-top:3px;accent-color:var(--accent)}
 .opts{flex-wrap:wrap;row-gap:8px}.linkbtn{background:none;border:0;color:var(--blue);font-size:12px;padding:0 0 10px;text-decoration:underline;width:100%;text-align:left}
+.bkrow{margin-top:12px}.bkrow>*{flex:1}.btnlike{display:flex;align-items:center;justify-content:center;text-align:center;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:13px;font-weight:700;cursor:pointer;background:#1c2a3d}.btnlike input{display:none}
+.count.warnpill{color:#ffc28a;border-color:#7a5a3a}#bkReady{margin-top:12px}
