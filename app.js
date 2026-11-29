@@ -310,11 +310,13 @@ function audioMime(blob, name = '') {
 function toBase64(blob) { return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(r.error); r.readAsDataURL(blob); }); }
 async function gmError(r) {
   let m = `${r.status}`; try { const j = await r.json(); m = (j.error && j.error.message) || m; } catch (e) {}
-  if (r.status === 400 && /API key/i.test(m)) return new Error('APIキーが正しくありません。Gemini設定を確認してください。');
-  if (r.status === 403) return new Error('APIキーに権限がありません（403）。キーを作り直してください。');
-  if (r.status === 404) return new Error('モデル名が見つかりません（404）。Gemini設定のモデルを「gemini-3.8-flash」などに変えてください。');
-  if (r.status === 429) return new Error('無料枠の回数上限に達しました（429）。しばらく待ってから再実行してください。');
-  return new Error(m);
+  const err = msg => Object.assign(new Error(msg), { status: r.status, raw: m });
+  if (r.status === 400 && /API key/i.test(m)) return err('APIキーが正しくありません。AI・用語設定を確認してください。');
+  if (r.status === 403) return err('APIキーに権限がありません（403）。キーを作り直してください。');
+  if (r.status === 404) return err('モデルが見つかりません（404）。');
+  if (r.status === 429) return err('無料枠の回数上限に達しました（429）。');
+  if (r.status === 503 || r.status === 500 || /high demand|overloaded|unavailable/i.test(m)) return err('Geminiが混雑しています（' + r.status + '）。');
+  return err(m);
 }
 async function uploadFile(s, blob, mime) {
   const start = await fetch(`${GM_BASE}/upload/v1beta/files`, {
@@ -337,16 +339,61 @@ async function uploadFile(s, blob, mime) {
   }
   return file;
 }
-async function gmGenerate(s, parts, system) {
-  const r = await fetch(`${GM_BASE}/v1beta/models/${encodeURIComponent(s.model)}:generateContent`, {
+const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const gmBusy = {}; // 混雑・上限だったモデルは15分間あと回しにする
+// 混雑（503/500）は同じモデルで最大3回、間隔を空けて再試行。それでもだめなら、または回数上限（429）・モデルなし（404）なら次のモデルへ。
+async function gmGenerateRetry(s, parts, system, label, onText) {
+  const all = [s.model, ...FALLBACK_MODELS].filter((m, i, a) => m && a.indexOf(m) === i);
+  const models = [...all.filter(m => !(gmBusy[m] > Date.now())), ...all.filter(m => gmBusy[m] > Date.now())];
+  let last;
+  for (let mi = 0; mi < models.length; mi++) {
+    const waits = [0, 8000, 20000];
+    for (let k = 0; k < waits.length; k++) {
+      if (waits[k]) {
+        for (let left = waits[k] / 1000; left > 0; left--) { setProgress(`Geminiが混雑中のため、${left}秒後にもう一度試します…（${models[mi]}・${k + 1}/3回目）`); await sleep(1000); }
+      }
+      try {
+        setProgress(`${label}（${models[mi]}）`);
+        const out = await gmGenerate(Object.assign({}, s, { model: models[mi] }), parts, system, t => { if (onText) onText(t); setProgress(`${label} ${t.length.toLocaleString()}文字`); });
+        return Object.assign(out, { model: models[mi] });
+      } catch (e) {
+        last = e;
+        if (!(e.status === 503 || e.status === 500 || e.status === 429 || e.status === 404)) throw e; // キー間違いなどは再試行しない
+        if (e.status === 429 || e.status === 404) break; // 次のモデルへ
+      }
+    }
+    gmBusy[models[mi]] = Date.now() + 15 * 60e3;
+    if (mi + 1 < models.length) { setProgress(`${models[mi]} が使えないため、${models[mi + 1]} に切り替えます…`); await sleep(1500); }
+  }
+  throw new Error((last ? last.message : '') + ' すべてのモデルで失敗しました。10〜30分ほど時間をおいて、もう一度押してください。');
+}
+// 返事を少しずつ受け取る（長い音声でも通信が切れにくく、途中経過を画面に出せる）
+async function gmGenerate(s, parts, system, onText) {
+  const r = await fetch(`${GM_BASE}/v1beta/models/${encodeURIComponent(s.model)}:streamGenerateContent?alt=sse`, {
     method: 'POST', headers: { 'x-goog-api-key': s.apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify({ systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.2, maxOutputTokens: 65536 } })
   });
   if (!r.ok) throw await gmError(r);
-  const j = await r.json(), c = (j.candidates || [])[0];
-  if (!c) throw new Error('AIから回答がありませんでした。' + ((j.promptFeedback && j.promptFeedback.blockReason) || ''));
-  const text = ((c.content && c.content.parts) || []).map(p => p.text || '').join('').trim();
-  return { text, cut: c.finishReason === 'MAX_TOKENS' };
+  let text = '', finish = '', buf = '', block = '';
+  const take = line => {
+    if (!line.startsWith('data:')) return;
+    const json = line.slice(5).trim(); if (!json || json === '[DONE]') return;
+    let j; try { j = JSON.parse(json); } catch (e) { return; }
+    if (j.error) throw Object.assign(new Error(j.error.message || 'Geminiでエラーが起きました。'), { status: j.error.code || 500 });
+    const c = (j.candidates || [])[0]; if (!c) { if (j.promptFeedback && j.promptFeedback.blockReason) block = j.promptFeedback.blockReason; return; }
+    text += ((c.content && c.content.parts) || []).map(p => p.thought ? '' : (p.text || '')).join('');
+    if (c.finishReason) finish = c.finishReason;
+    if (onText) onText(text);
+  };
+  if (r.body && r.body.getReader) {
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    for (;;) { const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true }); let i; while ((i = buf.indexOf('\n')) >= 0) { take(buf.slice(0, i).trim()); buf = buf.slice(i + 1); } }
+    take(buf.trim());
+  } else { (await r.text()).split('\n').forEach(l => take(l.trim())); }
+  text = text.trim();
+  if (!text) { const e = new Error(block ? 'AIが回答を拒否しました（' + block + '）。' : 'Geminiの回答が空でした。'); e.status = block ? 400 : 503; throw e; }
+  return { text, cut: finish === 'MAX_TOKENS' };
 }
 
 const TRANSCRIBE_SYSTEM = `あなたは日本語の会議・商談音声の文字起こし担当です。
@@ -401,12 +448,14 @@ async function gmTranscribe() {
       audioPart = { inlineData: { mimeType: mime, data: await toBase64(item.audio) } };
     } else {
       setProgress(`音声をアップロードしています…（${(item.audio.size / 1048576).toFixed(0)}MB）`);
-      const f = await uploadFile(s, item.audio, mime);
-      audioPart = { fileData: { mimeType: f.mimeType || mime, fileUri: f.uri } };
+      let f = item.gmFile && item.gmFile.exp > Date.now() ? item.gmFile : null; // 再実行時はアップロード済みの音声を使い回す（Google側に48時間保存）
+      if (!f) { const up = await uploadFile(s, item.audio, mime); f = { uri: up.uri, mimeType: up.mimeType || mime, exp: Date.now() + 47 * 3600e3 }; await saveCurrent({ gmFile: f }); }
+      else setProgress('アップロード済みの音声を使います…');
+      audioPart = { fileData: { mimeType: f.mimeType, fileUri: f.uri } };
     }
     setProgress('Geminiが文字起こし中です…（1時間の音声で数分かかります）');
     const prompt = `この音声を文字起こししてください。\nこれはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
-    const { text, cut } = await gmGenerate(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM);
+    const { text, cut, model } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, 'Geminiが文字起こし中です…（1時間の音声で数分かかります）', t => { $('transcript').value = t; });
     if (!text) throw new Error('文字起こしが空でした。音声に声が入っているか確認してください。');
     const fixed = applyFixes(text);
     $('transcript').value = fixed;
@@ -425,7 +474,7 @@ async function gmMinutes() {
   try {
     const item = await get(selected);
     const user = `件名：${item.title}\n日時：${new Date(item.created).toLocaleString('ja-JP')}\n参加者メモ：${$('speakerMap').value.trim() || '未設定'}\n\n文字起こし：\n${text}`;
-    const { text: out } = await gmGenerate(s, [{ text: user }], MINUTES_SYSTEM);
+    const { text: out } = await gmGenerateRetry(s, [{ text: user }], MINUTES_SYSTEM, 'Geminiが議事録を作成中です…', t => { $('minutes').value = t; });
     $('minutes').value = out;
     await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: out });
     setProgress('議事録が完成しました。金額・日付・固有名詞を確認してから共有してください。', 'done');
