@@ -27,3 +27,6 @@ html,body{overflow-x:hidden}*{min-width:0}.fixrow input{min-width:0;width:0}
 .contbanner{display:flex;align-items:center;justify-content:space-between;gap:10px;background:#0f2a2a;border:1px solid var(--accent);border-radius:10px;padding:10px 12px;margin:0 0 12px;font-size:12px;color:var(--accent);line-height:1.5}.contbanner .linkbtn{width:auto;padding:0;flex:none}
 .contbtn{width:100%;margin:0 0 10px;border:1px solid #ff8c8c66;color:#ffb3b3;background:#2a1a22}
 .warnline{color:#ffc28a;margin:0 0 10px}
+.restored{border:1px solid var(--accent)}.restored .big{width:100%}.restored .contbtn{margin-bottom:10px}
+.iconbtn{width:40px;height:40px;padding:0;font-size:20px;flex:none}
+.contsmall{border:1px solid #ff8c8c66;color:#ffb3b3;background:#2a1a22}

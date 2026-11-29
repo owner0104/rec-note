@@ -10,6 +10,11 @@
 <main>
 <section class="hero"><p class="eyebrow">YOUR MEETING, ORGANIZED</p><h1>話すだけで、<br><em>記録が残る。</em></h1><p class="sub">録音しながら文字起こし。録音済みの音声もGeminiで文字にして、議事録まで作れます。</p></section>
 <section class="card install"><details id="installBox"><summary><div><span class="eyebrow">IPHONE SETUP</span><h2>ホーム画面に追加</h2></div><span class="count">初回のみ</span></summary><ol><li>Safariでこのアプリを開く</li><li>画面下の共有ボタンをタップ</li><li>「ホーム画面に追加」を選択</li><li>追加をタップして完了</li></ol><p class="hint">※「ホーム画面に追加」が表示されない場合は、Safariで開いているか確認してください。</p></details></section>
+<section id="restoredCard" class="card restored hidden"><div class="sectiontop"><div><span class="eyebrow">RESTORED</span><h2>録音を復元しました</h2></div><button id="restoredClose" class="iconbtn" aria-label="閉じる">×</button></div>
+ <p id="restoredMsg" class="hint" style="margin:0 0 14px"></p>
+ <button id="restoredCont" class="big contbtn">● このまま続けて録音</button>
+ <button id="restoredOpen" class="big">内容を確認する</button>
+</section>
 <section class="recorder card">
  <div class="sectiontop"><div><span class="eyebrow">VOICE RECORDER</span><h2>新しい録音</h2></div><span id="status" class="status">待機中</span></div>
  <label class="fieldlabel" for="recordTitle">録音タイトル</label><input id="recordTitle" maxlength="80" placeholder="例：〇〇社 オフィス提案打ち合わせ">
