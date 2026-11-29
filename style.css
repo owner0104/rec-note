@@ -14,3 +14,5 @@ header{top:0;height:auto;min-height:76px;padding-top:env(safe-area-inset-top)}bo
 .settings details summary{cursor:pointer;font-size:13px;color:var(--blue);padding:4px 0}.settings .row{margin-top:12px}.settings .row button{flex:1}
 .aibox{border:1px solid #2f5e57;background:#0f2a2a55;border-radius:14px;padding:14px;margin:4px 0 10px}.aibox .row{margin-top:9px}
 .progress{font-size:12px;color:var(--accent);margin:10px 0 0;line-height:1.6}.progress.err{color:#ffc28a}.progress.busy::before{content:"";display:inline-block;width:10px;height:10px;margin-right:8px;border:2px solid var(--accent);border-top-color:transparent;border-radius:50%;animation:spin .8s linear infinite;vertical-align:-1px}@keyframes spin{to{transform:rotate(360deg)}}
+.fixbox{border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0 4px}.fixrow{display:flex;align-items:center;gap:6px;margin-bottom:8px}.fixrow input{flex:1;padding:10px;font-size:16px}.fixrow span{color:var(--muted)}.fixbox .row button{flex:1}
+input,textarea{font-size:16px}

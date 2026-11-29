@@ -69,8 +69,8 @@ function makeRec() {
     srFails = 0; srGotResult = true; interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const res = e.results[i], text = res[0].transcript.trim();
-      if (res.isFinal) { if (text) lines.push({ t: Math.max(0, nowSec() - 3), text }); }
-      else interim += text;
+      if (res.isFinal) { if (text) lines.push({ t: Math.max(0, nowSec() - 3), text: applyFixes(text) }); }
+      else interim += applyFixes(text);
     }
     liveRender();
   };
@@ -260,12 +260,39 @@ ${bullet(num)}
   await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: $('minutes').value });
 }
 
+/* ---------- 業界用語（オフィスデザイン・建築・内装） ---------- */
+const DEFAULT_GLOSSARY = [
+  '【工事区分・契約】A工事、B工事、C工事、原状回復、スケルトン、居抜き、内装監理、指定業者、工事区分表、オーナー、ビル管理会社、PM会社、デベロッパー、貸方基準',
+  '【床】OAフロア、置敷き、タイルカーペット、フロアタイル、長尺シート、塩ビシート、フローリング、巾木、ソフト巾木、セルフレベリング、不陸調整、配線ルート',
+  '【壁・天井】LGS、軽量鉄骨下地、PB、石膏ボード、クロス、ダイノックシート、ガラスパーティション、ローパーティション、スチールパーティション、可動間仕切り、造作壁、腰壁、システム天井、在来天井、ジプトーン、岩綿吸音板、天井高、梁、柱、躯体、スラブ、点検口、吸音パネル',
+  '【建具・セキュリティ】片開き戸、引戸、ガラス扉、フラッシュ扉、框扉、自動ドア、電気錠、カードリーダー、テンキー、入退室管理、防犯カメラ、セキュリティゲート、セキュリティレベル、ゾーン分け',
+  '【設備】空調、パッケージエアコン、天カセ、FCU、ファンコイル、全熱交換器、ロスナイ、換気、スプリンクラー、感知器、煙感知器、熱感知器、誘導灯、非常照明、排煙、防火区画、内装制限、消防法、建築基準法、消防申請、ダウンライト、ライン照明、間接照明、調光、コンセント、OAタップ、分電盤、幹線、弱電、LAN配線、Wi-Fi、アクセスポイント、サーバーラック、UPS、電話工事',
+  '【空間】エントランス、受付、待合、応接室、役員室、会議室、ミーティングスペース、Web会議ブース、フォンブース、集中ブース、リフレッシュスペース、カフェスペース、パントリー、執務室、フリーアドレス、固定席、ABW、グループアドレス、ハドルスペース、ファミレス席、ソファ席、ハイカウンター、パーソナルロッカー、書庫、倉庫、サーバー室、更衣室、給湯室、喫煙室、ショールーム',
+  '【家具・メーカー】什器、デスク、ワークチェア、上下昇降デスク、キャビネット、ラテラル、ワゴン、ホワイトボード、モニターアーム、サイネージ、ブラインド、ロールスクリーン、オカムラ、コクヨ、イトーキ、内田洋行、プラス、ハーマンミラー、ヴィトラ、スチールケース',
+  '【進め方・図面・お金】現調、現地調査、ヒアリング、ワークショップ、基本計画、基本設計、実施設計、レイアウト図、平面図、展開図、天井伏図、パース、仕上表、見積、概算、相見積、VE、減額、坪単価、工程表、着工、竣工、引渡し、施工図、定例、近隣挨拶、搬入、養生、夜間工事、休日工事、竣工検査、是正、手直し、移転、引越し、レイアウト変更、坪、平米、席数、人員計画、ゾーニング、動線、コンセプト',
+  '【経営・人事の話題】ブランディング、採用、定着、エンゲージメント、ウェルビーイング、ハイブリッドワーク、出社率、コミュニケーション、ファシリティマネジメント、FM、総務、人事',
+  '【社名】ヴィス'
+].join('\n');
+// 録音中の同時文字起こし（iPhone標準の音声認識）で起きやすい誤変換の置き換え。「誤→正」を1行ずつ。
+const DEFAULT_FIXES = [
+  'オーエーフロア→OAフロア', 'オーエー→OA', 'エルジーエス→LGS', 'ピービー→PB', 'エービーダブリュー→ABW', 'エフシーユー→FCU', 'ユーピーエス→UPS', 'ブイイー→VE', 'エフエム→FM',
+  'エー工事→A工事', 'ビー工事→B工事', 'シー工事→C工事', '現状回復→原状回復', 'げんじょうかいふく→原状回復', 'じゅうき→什器', '汁器→什器', '住器→什器', 'げんちょう→現調', '現長→現調',
+  '幅木→巾木', 'くたい→躯体', '区体→躯体', 'しゅんこう→竣工', '春光→竣工', 'そうけんせき→相見積', '相見積もり→相見積', '天かせ→天カセ', 'てんかせ→天カセ',
+  'ダイノック→ダイノックシート', 'ダイノックシートシート→ダイノックシート', 'ジプトン→ジプトーン', 'パーテーション→パーティション', '内層→内装', 'ないそう工事→内装工事',
+  'ゾーンニング→ゾーニング', 'フリーアドレスせき→フリーアドレス席', '坪たんか→坪単価', 'ウェブ会議→Web会議'
+].join('\n');
+function parseFixes(text) {
+  return (text || '').split('\n').map(l => l.split(/→|->|=>/)).filter(p => p.length === 2 && p[0].trim() && p[0].trim() !== p[1].trim()).map(p => [p[0].trim(), p[1].trim()]);
+}
+let FIXES = [];
+function loadFixes() { FIXES = parseFixes(gmSettings().fixes); }
+function applyFixes(text) { let t = text; for (const [a, b] of FIXES) t = t.split(a).join(b); return t; }
+
 /* ---------- Gemini（録音済み音声の文字起こし・議事録） ---------- */
-const DEFAULT_GLOSSARY = 'オフィス移転、内装工事、レイアウト、ゾーニング、什器、造作、OAフロア、天井、照明、空調、電気設備、LAN配線、セキュリティ、入退室管理、会議室、執務室、エントランス、受付、フリーアドレス、ABW、見積、工程表、施工、原状回復、B工事、C工事、ビル管理会社、総務、ファシリティ';
 const GM_KEY = 'rec-note-gemini';
 const GM_BASE = 'https://generativelanguage.googleapis.com';
 const INLINE_MAX = 14 * 1024 * 1024; // これより大きい音声はFiles APIでアップロード
-function gmSettings() { let s = {}; try { s = JSON.parse(localStorage.getItem(GM_KEY) || '{}'); } catch (e) {} return Object.assign({ apiKey: '', model: 'gemini-3.8-flash', glossary: DEFAULT_GLOSSARY }, s); }
+function gmSettings() { let s = {}; try { s = JSON.parse(localStorage.getItem(GM_KEY) || '{}'); } catch (e) {} if (!s.glossary || s.glossary.startsWith('オフィス移転、内装工事、レイアウト')) s.glossary = DEFAULT_GLOSSARY; if (s.fixes == null) s.fixes = DEFAULT_FIXES; return Object.assign({ apiKey: '', model: 'gemini-3.8-flash' }, s); }
 function gmSave(s) { try { localStorage.setItem(GM_KEY, JSON.stringify(s)); } catch (e) {} }
 function setProgress(msg, mode = 'busy') { const p = $('aiProgress'); p.textContent = msg; p.className = 'progress' + (msg ? '' : ' hidden') + (mode === 'busy' ? ' busy' : mode === 'err' ? ' err' : ''); }
 function lockAI(on) { ['gmAll', 'gmTranscribe', 'gmMinutes'].forEach(id => $(id).disabled = on); }
@@ -378,11 +405,12 @@ async function gmTranscribe() {
       audioPart = { fileData: { mimeType: f.mimeType || mime, fileUri: f.uri } };
     }
     setProgress('Geminiが文字起こし中です…（1時間の音声で数分かかります）');
-    const prompt = `この音声を文字起こししてください。\n用語集（表記の参考）：${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
+    const prompt = `この音声を文字起こししてください。\nこれはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
     const { text, cut } = await gmGenerate(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM);
     if (!text) throw new Error('文字起こしが空でした。音声に声が入っているか確認してください。');
-    $('transcript').value = text;
-    await saveCurrent({ transcript: text });
+    const fixed = applyFixes(text);
+    $('transcript').value = fixed;
+    await saveCurrent({ transcript: fixed });
     setProgress(cut ? '文字起こしが長すぎて途中で切れました。音声を短く分けて読み込んでください。' : '文字起こしが完了しました。', cut ? 'err' : 'done');
     return !cut;
   } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
@@ -418,7 +446,7 @@ async function importAudio(file) {
   await put(item); await render(); await showDetail(item.id);
   setProgress('読み込みました。「Geminiで文字起こし＋議事録を作成」を押してください。', 'done');
 }
-function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
+function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('fixes').value = s.fixes; loadFixes(); $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
 
 /* ---------- Claudeアプリで清書する用のコピー ---------- */
 async function copyForClaude() {
@@ -461,9 +489,18 @@ loadPrefs();
 fillSettings();
 $('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
 $('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
-$('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim() }); fillSettings(); alert('Gemini設定を保存しました。'); };
+$('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim(), fixes: $('fixes').value.trim() }); fillSettings(); alert('設定を保存しました。'); };
 $('clearKey').onclick = () => { if (!confirm('APIキーをこの端末から削除しますか？')) return; const s = gmSettings(); s.apiKey = ''; gmSave(s); fillSettings(); };
-$('resetGlossary').onclick = () => { $('glossary').value = DEFAULT_GLOSSARY; };
+$('resetGlossary').onclick = () => { if (confirm('用語集と置き換え辞書を初期値に戻しますか？（追加した語は消えます）')) { $('glossary').value = DEFAULT_GLOSSARY; $('fixes').value = DEFAULT_FIXES; } };
+$('fixNow').onclick = async () => { loadFixes(); const before = $('transcript').value, after = applyFixes(before); if (before === after) return alert('置き換える語は見つかりませんでした。'); $('transcript').value = after; await saveCurrent({ transcript: after }); alert('辞書で修正して保存しました。'); };
+$('addFix').onclick = async () => {
+  const a = $('fixWrong').value.trim(), b = $('fixRight').value.trim();
+  if (!a || !b) return alert('「間違って出た言葉」と「正しい言葉」を両方入れてください。');
+  const st = gmSettings(); st.fixes = (st.fixes ? st.fixes + '\n' : '') + `${a}→${b}`; gmSave(st); fillSettings();
+  const t = applyFixes($('transcript').value); $('transcript').value = t; if (selected) await saveCurrent({ transcript: t });
+  $('fixWrong').value = $('fixRight').value = '';
+  alert(`「${a}」→「${b}」を辞書に登録し、この文字起こしも修正しました。次回から自動で直ります。`);
+};
 const isRecording = () => !$('stopBtn').disabled;
 const isPaused = () => $('pauseBtn').textContent === '再開';
 // 録音の途中で「音声を保存」をオン・オフ
