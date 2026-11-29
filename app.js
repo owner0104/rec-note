@@ -20,7 +20,7 @@ function mmss(s) { s = Math.floor(s); return `${String(Math.floor(s / 60)).padSt
 function setTime() { $('timer').textContent = fmt(nowSec()); }
 function safe(s) { return s.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60); }
 function download(blob, name) { const a = document.createElement('a'); const url = URL.createObjectURL(blob); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1500); }
-function extOf(type) { return /mp4|m4a|aac/.test(type) ? 'm4a' : 'webm'; }
+function extOf(type) { return /aac/.test(type) ? 'aac' : /mp4|m4a/.test(type) ? 'm4a' : /wav/.test(type) ? 'wav' : 'webm'; }
 
 /* ---------- 一覧 ---------- */
 async function render() {
@@ -70,7 +70,7 @@ function makeRec() {
     srFails = 0; srGotResult = true; interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const res = e.results[i], text = res[0].transcript.trim();
-      if (res.isFinal) { if (text) lines.push({ t: Math.max(0, nowSec() - 3), text: applyFixes(text) }); }
+      if (res.isFinal) { if (text) lines.push({ t: Math.max(sessionStart, nowSec() - 3), text: applyFixes(text) }); }
       else interim += applyFixes(text);
     }
     liveRender();
@@ -119,6 +119,7 @@ function setRecordingUI(on) {
 }
 
 let boostCtx = null, boostTrack = null;
+let contTarget = null, sessionStart = 0; // 続きを録音する元の記録／この録音の開始時刻（秒）
 // 録音中の音声認識に渡す「小さな声を持ち上げた音」を作る（コンプレッサー＋増幅）
 function buildLiveBoost(stream) {
   try {
@@ -136,7 +137,7 @@ function closeLiveBoost() { try { boostCtx && boostCtx.close(); } catch (e) {} b
 function start() {
   const wantAudio = $('saveAudio').checked, wantText = $('liveText').checked && !!SR;
   if (!wantAudio && !wantText) { alert('「音声を保存」か「同時に文字起こし」のどちらかをオンにしてください。'); return; }
-  lines = []; interim = ''; elapsed = 0; recorder = null; stream = null; chunks = []; audioFrom = 0;
+  lines = []; interim = ''; elapsed = contTarget ? contTarget.duration || 0 : 0; recorder = null; stream = null; chunks = []; audioFrom = elapsed; sessionStart = elapsed; // 続き録音なら時刻も続きから
   // 1) 文字起こしはタップ直後に開始（iPhoneはタップ操作の中でないと開始できない）
   try { const AC = window.AudioContext || window.webkitAudioContext; boostCtx = new AC(); boostCtx.resume && boostCtx.resume(); } catch (e) { boostCtx = null; }
   if (wantText) startRecognition(); else srInfo('');
@@ -198,15 +199,43 @@ async function stop() {
     const transcript = lines.map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
     const title = $('recordTitle').value.trim() || `録音 ${new Date().toLocaleString('ja-JP')}`;
     closeLiveBoost();
-    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, liveTranscript: transcript, transcript };
-    await put(item);
+    let item;
+    if (contTarget) { item = await appendTo(contTarget.id, audio, transcript, elapsed); }
+    else { item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, liveTranscript: transcript, transcript }; await put(item); }
+    setContinue(null);
     await finishDraft(); // 正常に保存できたので自動保存の途中データは消す
     elapsed = 0; setTime(); $('live').classList.add('hidden');
     $('status').textContent = '保存済み'; $('recordTitle').value = '';
     await render(); await showDetail(item.id);
     // 録音後にGeminiで小さな声まで拾い直す（APIキー登録済み・音声あり・設定オンのとき）
-    if (audio && !item.audioFrom && $('autoGemini').checked && gmSettings().apiKey) gmTranscribe({ auto: true });
+    if (item.audio && !item.audioFrom && $('autoGemini').checked && gmSettings().apiKey) gmTranscribe({ auto: true });
   } catch (e) { $('status').textContent = '保存エラー'; alert('保存でエラーが起きました。自動保存されたところまでは、次に開いたとき復元できます。\n' + e.message); }
+}
+
+/* ---------- 続きから録音 ---------- */
+// 元の記録に、音声と文字起こしを継ぎ足す（時刻は続きから）
+async function appendTo(id, audio, transcript, totalSec) {
+  const base = await get(id); if (!base) throw new Error('続きを録音する元の記録が見つかりません。');
+  let joined = base.audio, note = '';
+  if (audio) {
+    try { joined = await joinAudio(base.audio, audio); }
+    catch (e) { // つなげない形式のときは、続きを別の記録として残す
+      const extra = { id: crypto.randomUUID(), title: base.title + '（続き）', created: Date.now(), duration: Math.round(totalSec), audio, audioFrom: Math.round(base.duration || 0), liveTranscript: transcript, transcript };
+      await put(extra); note = '音声をつなげられない形式だったため、続きの音声は「（続き）」として別に保存しました。';
+    }
+  }
+  const add = s0 => [s0 || '', transcript].filter(Boolean).join('\n');
+  const item = Object.assign(base, { audio: joined, duration: Math.round(Math.max(totalSec, base.duration || 0)), transcript: add(base.transcript), liveTranscript: add(base.liveTranscript), gmFile: null, gmSegs: null, gmPart: null });
+  if (base.minutes) item.minutesStale = true;
+  await put(item);
+  if (note) alert(note);
+  return item;
+}
+function setContinue(item) {
+  contTarget = item ? { id: item.id, title: item.title, duration: item.duration || 0 } : null;
+  $('contBanner').classList.toggle('hidden', !item);
+  if (item) { $('contText').textContent = `「${item.title}」の続きを録音します（${fmt(item.duration)}から）`; $('recordTitle').value = item.title; $('recordTitle').disabled = true; elapsed = item.duration || 0; setTime(); elapsed = 0; }
+  else { $('recordTitle').disabled = false; }
 }
 
 /* ---------- 録音中の自動保存（1分ごと＋画面を離れたとき） ---------- */
@@ -224,7 +253,7 @@ async function autosave() {
       await put({ id: `${draftId}-part-${String(partNo).padStart(5, '0')}`, kind: 'part', draft: draftId, n: partNo, blob: new Blob(fresh, { type: (recorder && recorder.mimeType) || 'audio/mp4' }) });
       partNo++; savedChunks += fresh.length;
     }
-    await put({ id: draftId, kind: 'draft', title: $('recordTitle').value.trim() || `録音 ${new Date(draftCreated).toLocaleString('ja-JP')}`, created: draftCreated, duration: Math.round(nowSec()), lines: lines.slice(), audioFrom: Math.round(audioFrom), parts: partNo, savedAt: Date.now() });
+    await put({ id: draftId, kind: 'draft', title: $('recordTitle').value.trim() || `録音 ${new Date(draftCreated).toLocaleString('ja-JP')}`, created: draftCreated, duration: Math.round(nowSec()), lines: lines.slice(), audioFrom: Math.round(audioFrom), parts: partNo, savedAt: Date.now(), continueOf: contTarget ? contTarget.id : null });
     srInfo($('liveState').classList.contains('warn') ? $('liveState').textContent : `自動保存 ${new Date().toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })}`);
   } catch (e) {} finally { autosaving = false; }
 }
@@ -244,9 +273,15 @@ async function recoverDrafts() {
     if (confirm(`前回の録音「${d.title}」（約${min}分）が、保存されないまま終わっています。\n自動保存されたところまで復元しますか？`)) {
       const audio = parts.length ? new Blob(parts.map(p => p.blob), { type: parts[0].blob.type || 'audio/mp4' }) : null;
       const transcript = (d.lines || []).map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
-      await put({ id: crypto.randomUUID(), title: d.title + '（復元）', created: d.created, duration: d.duration || 0, audio, audioFrom: d.audioFrom || 0, liveTranscript: transcript, transcript });
-      await removeDraft(d.id);
-      alert('復元しました。録音ライブラリに「（復元）」として入っています。');
+      if (d.continueOf && await get(d.continueOf)) { // 続き録音の途中だった場合は、元の記録に継ぎ足す
+        await appendTo(d.continueOf, audio, transcript, d.duration || 0);
+        await removeDraft(d.id);
+        alert('復元しました。続きの録音を、元の記録に継ぎ足しました。');
+      } else {
+        await put({ id: crypto.randomUUID(), title: d.title + '（復元）', created: d.created, duration: d.duration || 0, audio, audioFrom: d.audioFrom || 0, liveTranscript: transcript, transcript });
+        await removeDraft(d.id);
+        alert('復元しました。録音ライブラリに「（復元）」として入っています。続けて録音するときは、その記録を開いて「この録音の続きを録音」を押してください。');
+      }
     } else if (confirm('復元しない場合、この途中の録音は削除します。削除してよろしいですか？\n（「キャンセル」で次回また確認します）')) await removeDraft(d.id);
   }
 }
@@ -316,6 +351,7 @@ async function showDetail(id) {
   if (item.audio) { $('player').src = URL.createObjectURL(item.audio); $('player').classList.remove('hidden'); $('exportAudio').disabled = false; }
   else { $('player').removeAttribute('src'); $('player').classList.add('hidden'); $('exportAudio').disabled = true; }
   $('audioNote').textContent = item.audio ? (item.audioFrom ? `※音声は録音開始から ${mmss(item.audioFrom)} の時点から保存されています（文字起こしの時刻とずれます）。` : '') : '音声は保存されていません（文字起こしのみ）。';
+  $('minutesStale').classList.toggle('hidden', !item.minutesStale);
   $('restoreLive').classList.toggle('hidden', !(item.liveTranscript && item.liveTranscript !== item.transcript));
   setProgress('', 'done'); $('gmTranscribe').disabled = $('gmAll').disabled = !item.audio;
   $('detail').classList.remove('hidden'); $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -586,6 +622,7 @@ const MINUTES_SYSTEM = `あなたはオフィス内装・移転プロジェク�
 // 対応：ボイスメモ（m4a・AAC）とREC NOTEで録った音声（mp4）。ロスレス（ALAC）などは対象外。
 function splitAAC(buf, segSec) {
   const u8 = new Uint8Array(buf), dv = new DataView(buf), N = u8.length;
+  if (N > 7 && u8[0] === 0xFF && (u8[1] & 0xF6) === 0xF0) return splitADTS(u8, segSec); // 続き録音でつないだ音声（ADTS）
   const str = o => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
   const boxes = (a, b) => { const out = []; let o = a; while (o + 8 <= b) { let size = dv.getUint32(o), hdr = 8; const type = str(o + 4); if (size === 1) { size = Number(dv.getBigUint64(o + 8)); hdr = 16; } else if (size === 0) size = b - o; if (size < hdr || o + size > b) break; out.push({ type, s: o, d: o + hdr, e: o + size }); o += size; } return out; };
   const find = (list, t) => list.find(x => x.type === t);
@@ -657,6 +694,33 @@ function splitAAC(buf, segSec) {
   }
   flush(t);
   return segs;
+}
+
+function splitADTS(u8, segSec) {
+  const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+  const frames = []; let o = 0, t = 0;
+  while (o + 7 <= u8.length && u8[o] === 0xFF && (u8[o + 1] & 0xF6) === 0xF0) {
+    const len = ((u8[o + 3] & 3) << 11) | (u8[o + 4] << 3) | (u8[o + 5] >> 5), rate = RATES[(u8[o + 2] >> 2) & 15] || 44100;
+    if (len < 7 || o + len > u8.length) break;
+    frames.push([o, len, t]); t += 1024 / rate; o += len;
+  }
+  if (!frames.length) throw new Error('ADTSなし');
+  const total = t, segLen = total <= segSec * 1.3 ? total + 1 : segSec, segs = [];
+  let a = 0, segStart = 0;
+  for (let i = 0; i <= frames.length; i++) {
+    const ft = i < frames.length ? frames[i][2] : total;
+    if (i === frames.length || ft - segStart >= segLen) {
+      const from = frames[a][0], to = i < frames.length ? frames[i][0] : frames[frames.length - 1][0] + frames[frames.length - 1][1];
+      segs.push({ st: segStart, en: ft, blob: new Blob([u8.subarray(from, to)], { type: 'audio/aac' }) }); a = i; segStart = ft;
+    }
+  }
+  return segs;
+}
+// 2つの音声を1本につなぐ（AACの生データ形式に変換して連結）
+async function joinAudio(a, b) {
+  if (!a) return b; if (!b) return a;
+  const toAdts = async x => splitAAC(await x.arrayBuffer(), 1e9)[0].blob;
+  return new Blob([await toAdts(a), await toAdts(b)], { type: 'audio/aac' });
 }
 
 /* ---------- 音量の自動補正（小さな声を持ち上げる） ---------- */
@@ -801,7 +865,7 @@ async function gmMinutes() {
     const user = `件名：${item.title}\n日時：${new Date(item.created).toLocaleString('ja-JP')}\n参加者メモ：${$('speakerMap').value.trim() || '未設定'}\n\n文字起こし：\n${text}`;
     const { text: out } = await gmGenerateRetry(s, [{ text: user }], MINUTES_SYSTEM, '議事録を作成中', t => { $('minutes').value = t; });
     $('minutes').value = out;
-    await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: out });
+    await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: out, minutesStale: false }); $('minutesStale').classList.add('hidden');
     setProgress('議事録が完成しました。金額・日付・固有名詞を確認してから共有してください。', 'done');
     return true;
   } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
@@ -863,6 +927,13 @@ loadPrefs();
 fillSettings();
 $('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
 $('restoreLive').onclick = async () => { const it = await get(selected); if (!confirm('録音中の文字起こし（iPhone標準）に戻しますか？今の文字起こしは消えます。')) return; $('transcript').value = it.liveTranscript; await saveCurrent({ transcript: it.liveTranscript }); $('restoreLive').classList.add('hidden'); };
+$('contRec').onclick = async () => {
+  if (!$('stopBtn').disabled) return alert('録音中です。いまの録音を終了してから押してください。');
+  const it = await get(selected); setContinue(it);
+  document.querySelector('.recorder').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  start(); // タップした流れのまま録音を開始（iPhoneの音声認識の制約）
+};
+$('contCancel').onclick = () => { if ($('stopBtn').disabled) { setContinue(null); setTime(); } };
 $('bkMake').onclick = makeBackup; $('bkSave').onclick = saveBackup;
 $('bkRestore').onchange = e => { restoreBackup(e.target.files[0]); e.target.value = ''; };
 $('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
