@@ -103,7 +103,7 @@ function stopRecognition() { recActive = false; clearTimeout(srTimer); try { rec
 /* ---------- 録音 ---------- */
 async function lockScreenAwake() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
 function releaseWake() { try { wakeLock && wakeLock.release().catch(() => {}); } catch (e) {} wakeLock = null; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && $('stopBtn').disabled === false) lockScreenAwake(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && ($('stopBtn').disabled === false || aiRunning)) lockScreenAwake(); });
 function savePrefs() { try { localStorage.setItem('rec-note-mode', JSON.stringify({ a: $('saveAudio').checked, t: $('liveText').checked })); } catch (e) {} }
 function loadPrefs() {
   let p = null; try { p = JSON.parse(localStorage.getItem('rec-note-mode')); } catch (e) {}
@@ -382,7 +382,8 @@ async function gmGenerateRetry(s, parts, system, label, onText, pctOf) {
         return Object.assign(out, { model: models[mi] });
       } catch (e) {
         last = e;
-        if (!(e.status === 503 || e.status === 500 || e.status === 429 || e.status === 404)) throw e; // キー間違いなどは再試行しない
+        if (e instanceof TypeError || /Load failed|Failed to fetch|NetworkError/i.test(e.message)) { e.status = 0; e.message = '通信が途中で切れました。'; }
+        if (!(e.status === 0 || e.status === 503 || e.status === 500 || e.status === 429 || e.status === 404)) throw e; // キー間違いなどは再試行しない
         if (e.status === 429 || e.status === 404) break; // 次のモデルへ
       }
     }
@@ -457,12 +458,19 @@ const MINUTES_SYSTEM = `あなたはオフィス内装・移転プロジェク�
 ■ 数値・条件メモ
 ・（金額、面積、席数、工期、日程など）`;
 
+const SEG_SEC = 15 * 60; // 長い音声は15分ずつ区切って文字起こし（通信切れに強く、区切りごとに保存）
+let aiRunning = false;
 async function gmTranscribe() {
   const s = needKey(); if (!s) return false;
-  const item = await get(selected);
+  let item = await get(selected);
   if (!item.audio) { alert('この記録には音声がありません。'); return false; }
-  if ($('transcript').value.trim() && !confirm('今の文字起こしを、Geminiの文字起こしで置き換えます。よろしいですか？')) return false;
-  lockAI(true);
+  const dur = item.duration || 0;
+  // 前回が途中で止まっていたら、続きから再開できる
+  let startSec = 0, acc = '';
+  if (item.gmPart && item.gmPart.done > 0 && item.gmPart.done < dur && item.transcript && confirm(`前回は ${mmss(item.gmPart.done)} まで文字起こし済みです。続きから再開しますか？\n（「キャンセル」で最初からやり直します）`)) {
+    startSec = item.gmPart.done; acc = item.transcript;
+  } else if ($('transcript').value.trim() && !confirm('今の文字起こしを、Geminiの文字起こしで置き換えます。よろしいですか？')) return false;
+  lockAI(true); aiRunning = true; lockScreenAwake();
   try {
     const mime = audioMime(item.audio, item.fileName || '');
     let audioPart;
@@ -476,23 +484,42 @@ async function gmTranscribe() {
       else setProgress('アップロード済みの音声を使います…');
       audioPart = { fileData: { mimeType: f.mimeType, fileUri: f.uri } };
     }
-    const prompt = `この音声を文字起こししてください。\nこれはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
-    const { text, cut, model } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, '文字起こし中', t => { $('transcript').value = t; $('transcript').scrollTop = $('transcript').scrollHeight; }, t => item.duration ? Math.min(99, lastStamp(t) / item.duration * 100) : null);
-    if (!text) throw new Error('文字起こしが空でした。音声に声が入っているか確認してください。');
-    const fixed = applyFixes(text);
-    $('transcript').value = fixed;
-    await saveCurrent({ transcript: fixed });
-    setProgress(cut ? '文字起こしが長すぎて途中で切れました。音声を短く分けて読み込んでください。' : '文字起こしが完了しました。', cut ? 'err' : 'done');
-    return !cut;
-  } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
-  finally { lockAI(false); }
+    const base = `これはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
+    const segs = [];
+    if (!dur || dur <= SEG_SEC * 1.3) segs.push([0, dur]);
+    else for (let st = 0; st < dur; st += SEG_SEC) segs.push([st, Math.min(dur, st + SEG_SEC)]);
+    let cutAny = false;
+    for (let i = 0; i < segs.length; i++) {
+      const [st, en] = segs[i];
+      if (en <= startSec) continue;
+      const one = segs.length === 1;
+      const prompt = one ? `この音声を最初から最後まで文字起こししてください。\n${base}`
+        : `この音声のうち、${mmss(st)} から ${mmss(en)} までの部分だけを文字起こししてください。それ以外の部分は書かないでください。\nタイムスタンプは音声の先頭からの時刻（例：[${mmss(st)}]）で書いてください。区切りをまたぐ発言は、始まった区間の側に全部書いてください。\n${acc ? '直前の区間は次の内容で終わっています（重複して書かないでください）：\n' + acc.slice(-200) + '\n' : ''}${base}`;
+      const label = one ? '文字起こし中' : `文字起こし中（${i + 1}/${segs.length}区間）`;
+      const prefix = acc ? acc + '\n' : '';
+      const { text, cut } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, label,
+        t => { $('transcript').value = prefix + t; $('transcript').scrollTop = $('transcript').scrollHeight; },
+        t => dur ? Math.min(99, Math.max(st, Math.min(en, lastStamp(t) || st)) / dur * 100) : null);
+      cutAny = cutAny || cut;
+      acc = prefix + applyFixes(text);
+      $('transcript').value = acc;
+      item = await saveCurrent({ transcript: acc, gmPart: { done: en } }); // 区間ごとに保存（途中で止まっても続きから再開できる）
+    }
+    await saveCurrent({ transcript: acc, gmPart: null });
+    setProgress(cutAny ? '一部の区間が長すぎて途中で切れた可能性があります。文字起こしを確認してください。' : '文字起こしが完了しました。', cutAny ? 'err' : 'done');
+    return true;
+  } catch (e) {
+    const net = e.status === 0 || /Load failed|Failed to fetch|NetworkError|network/i.test(e.message);
+    setProgress(net ? '通信が途中で切れました。画面ロックや電波を確認して、もう一度押してください。続きから再開できます。' : 'エラー：' + e.message, 'err');
+    return false;
+  } finally { lockAI(false); aiRunning = false; if ($('stopBtn').disabled) releaseWake(); }
 }
 async function gmMinutes() {
   const s = needKey(); if (!s) return false;
   const text = $('transcript').value.trim();
   if (!text) { alert('先に文字起こしを作成してください。'); return false; }
   if ($('minutes').value.trim() && !confirm('今の議事録を上書きします。よろしいですか？')) return false;
-  lockAI(true); setProgress('Geminiが議事録を作成中です…');
+  lockAI(true); aiRunning = true; lockScreenAwake(); setProgress('Geminiが議事録を作成中です…');
   try {
     const item = await get(selected);
     const user = `件名：${item.title}\n日時：${new Date(item.created).toLocaleString('ja-JP')}\n参加者メモ：${$('speakerMap').value.trim() || '未設定'}\n\n文字起こし：\n${text}`;
@@ -502,7 +529,7 @@ async function gmMinutes() {
     setProgress('議事録が完成しました。金額・日付・固有名詞を確認してから共有してください。', 'done');
     return true;
   } catch (e) { setProgress('エラー：' + e.message, 'err'); return false; }
-  finally { lockAI(false); }
+  finally { lockAI(false); aiRunning = false; if ($('stopBtn').disabled) releaseWake(); }
 }
 async function gmAll() { if (await gmTranscribe()) await gmMinutes(); }
 
