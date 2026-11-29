@@ -8,3 +8,5 @@
 .hint.warn{color:#ffc28a}
 .mbox{display:flex;flex-direction:column;gap:8px;margin:6px 0 10px}button.big{width:100%;padding:14px;font-size:13px}
 .detail .row button{flex:1 1 22%;min-width:80px;white-space:nowrap}.hidden{display:none!important}
+header{top:0;height:auto;min-height:76px;padding-top:env(safe-area-inset-top)}body{padding-top:0}
+.livestate.warn{color:#ffc28a;text-align:left;line-height:1.6;font-size:11px}

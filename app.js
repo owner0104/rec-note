@@ -46,95 +46,145 @@ async function render() {
 }
 
 /* ---------- リアルタイム文字起こし（iPhone標準の音声認識） ---------- */
+// iPhoneは認識が数秒〜1分で切れるため、録音中は自動で再開する。
+// 失敗が続く場合は間隔を空け、5回続いたら止めて理由を表示する（画面が固まるのを防ぐ）。
+let srFails = 0, srGotResult = false, srTimer = null;
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const STANDALONE = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const SR_ERR = { 'not-allowed': '音声認識が許可されていません（設定 → Safari → マイク／音声認識を確認）', 'service-not-allowed': 'この起動方法では音声認識が使えません。Safariで開いてください', 'audio-capture': 'マイクを音声認識に使えませんでした。「音声を保存」をオフにして試してください', 'network': '通信エラーで音声認識が止まりました。電波を確認してください', 'no-speech': '声が聞き取れませんでした', 'aborted': '音声認識が中断されました' };
+function esc(s) { return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function srInfo(msg, warn = false) { const el = $('liveState'); el.textContent = msg; el.classList.toggle('warn', warn); }
 function liveRender() {
   const box = $('live');
   const last = lines.slice(-6).map(l => `<p><time>${mmss(l.t)}</time>${esc(l.text)}</p>`).join('');
-  box.innerHTML = last + (interim ? `<p class="interim"><time>…</time>${esc(interim)}</p>` : '') || '<p class="ph">話し始めると、ここに文字が出ます。</p>';
+  box.innerHTML = (last + (interim ? `<p class="interim"><time>…</time>${esc(interim)}</p>` : '')) || '<p class="ph">話し始めると、ここに文字が出ます。</p>';
   box.scrollTop = box.scrollHeight;
 }
-function esc(s) { return s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-function startRecognition() {
-  if (!SR) return;
-  rec = new SR();
-  rec.lang = 'ja-JP'; rec.continuous = true; rec.interimResults = true;
-  rec.onresult = e => {
-    interim = '';
+function makeRec() {
+  const r = new SR();
+  r.lang = 'ja-JP'; r.interimResults = true;
+  r.continuous = !IOS; // iPhoneは連続モードが不安定なため、1発話ごとに区切って自動再開
+  r.onstart = () => { srInfo('文字起こし中'); };
+  r.onresult = e => {
+    srFails = 0; srGotResult = true; interim = '';
     for (let i = e.resultIndex; i < e.results.length; i++) {
-      const r = e.results[i], text = r[0].transcript.trim();
-      if (r.isFinal) { if (text) lines.push({ t: Math.max(0, nowSec() - 3), text }); }
+      const res = e.results[i], text = res[0].transcript.trim();
+      if (res.isFinal) { if (text) lines.push({ t: Math.max(0, nowSec() - 3), text }); }
       else interim += text;
     }
     liveRender();
   };
-  rec.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { recActive = false; $('liveState').textContent = '音声認識が許可されていません'; } };
-  // iPhoneは無音や一定時間で認識が切れるため、録音中は自動で再開する
-  rec.onend = () => { if (interim) { lines.push({ t: nowSec(), text: interim }); interim = ''; liveRender(); } if (recActive) setTimeout(() => { try { rec.start(); } catch (e) {} }, 250); };
-  recActive = true;
-  try { rec.start(); } catch (e) {}
+  r.onerror = e => {
+    if (e.error === 'no-speech' || e.error === 'aborted') return; // 無音は正常
+    srFails++;
+    srInfo(e.error === 'audio-capture' && !$('saveAudio').checked ? 'マイクを音声認識に使えませんでした。他のアプリがマイクを使っていないか確認し、Safariで開いて試してください' : (SR_ERR[e.error] || ('音声認識エラー：' + e.error)), true);
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') recActive = false;
+  };
+  r.onend = () => {
+    if (interim) { lines.push({ t: nowSec(), text: interim }); interim = ''; liveRender(); }
+    if (!recActive) return;
+    if (!srGotResult) srFails++;
+    srGotResult = false;
+    if (srFails >= 6) { recActive = false; srInfo($('liveState').classList.contains('warn') ? $('liveState').textContent + '（文字起こしを停止しました）' : '文字起こしが開始できませんでした。「音声を保存」をオフにするか、Safariで開いて試してください', true); return; }
+    const wait = Math.min(300 * 2 ** Math.max(0, srFails - 1), 4000);
+    clearTimeout(srTimer); srTimer = setTimeout(() => { if (recActive) { try { r.start(); } catch (e) {} } }, wait);
+  };
+  return r;
 }
-function stopRecognition() { recActive = false; try { rec && rec.stop(); } catch (e) {} }
+function startRecognition() { // 必ずボタンを押した直後（同期処理内）に呼ぶ：iPhoneの制約
+  if (!SR) return;
+  srFails = 0; srGotResult = false; recActive = true;
+  rec = makeRec();
+  srInfo('文字起こしを準備中…');
+  try { rec.start(); } catch (e) { srInfo('音声認識を開始できませんでした：' + e.message, true); recActive = false; }
+}
+function stopRecognition() { recActive = false; clearTimeout(srTimer); try { rec && rec.stop(); } catch (e) {} }
 
 /* ---------- 録音 ---------- */
 async function lockScreenAwake() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
-function releaseWake() { try { wakeLock && wakeLock.release(); } catch (e) {} wakeLock = null; }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && (recActive || (recorder && recorder.state === 'recording'))) lockScreenAwake(); });
+function releaseWake() { try { wakeLock && wakeLock.release().catch(() => {}); } catch (e) {} wakeLock = null; }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && $('stopBtn').disabled === false) lockScreenAwake(); });
+function savePrefs() { try { localStorage.setItem('rec-note-mode', JSON.stringify({ a: $('saveAudio').checked, t: $('liveText').checked })); } catch (e) {} }
+function loadPrefs() {
+  let p = null; try { p = JSON.parse(localStorage.getItem('rec-note-mode')); } catch (e) {}
+  // iPhoneでは「録音」と「文字起こし」がマイクを取り合うことがあるため、初期値は文字起こしのみ
+  if (!p) p = { a: !IOS || !SR, t: !!SR };
+  $('saveAudio').checked = p.a; $('liveText').checked = p.t && !!SR;
+}
+function setRecordingUI(on) {
+  $('recordBtn').disabled = on; $('pauseBtn').disabled = !on; $('stopBtn').disabled = !on;
+  $('saveAudio').disabled = on; $('liveText').disabled = on || !SR;
+  $('status').classList.toggle('live', on); $('meter').classList.toggle('active', on);
+  if (!on) $('pauseBtn').textContent = '一時停止';
+}
 
-async function start() {
-  lines = []; interim = ''; elapsed = 0;
+function start() {
   const wantAudio = $('saveAudio').checked, wantText = $('liveText').checked && !!SR;
   if (!wantAudio && !wantText) { alert('「音声を保存」か「同時に文字起こし」のどちらかをオンにしてください。'); return; }
+  lines = []; interim = ''; elapsed = 0; recorder = null; stream = null; chunks = [];
+  // 1) 文字起こしはタップ直後に開始（iPhoneはタップ操作の中でないと開始できない）
+  if (wantText) startRecognition(); else srInfo('');
+  // 2) 画面を録音中にする（ここで先に切り替え、ボタンが必ず効くようにする）
+  startedAt = Date.now();
+  $('live').classList.toggle('hidden', !wantText); liveRender();
+  $('status').textContent = '録音中'; setRecordingUI(true);
+  clearInterval(tick); tick = setInterval(setTime, 250);
+  lockScreenAwake();
+  // 3) 音声の保存は後から開始（失敗しても文字起こしは続ける）
+  if (wantAudio) startAudio();
+}
+async function startAudio() {
   try {
-    if (wantAudio) {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-      chunks = [];
-      const mt = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
-      recorder = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
-      recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-      recorder.start(1000);
-    } else recorder = null;
-    if (wantText) startRecognition();
-    startedAt = Date.now();
-    $('live').classList.toggle('hidden', !wantText); liveRender();
-    $('liveState').textContent = wantText ? '文字起こし中' : '';
-    $('status').textContent = '録音中'; $('status').classList.add('live'); $('meter').classList.add('active');
-    $('recordBtn').disabled = true; $('pauseBtn').disabled = false; $('stopBtn').disabled = false; $('saveAudio').disabled = $('liveText').disabled = true;
-    tick = setInterval(setTime, 250);
-    lockScreenAwake();
-  } catch (e) { alert('マイクを利用できません。マイクの許可とHTTPS接続を確認してください。\n' + e.message); }
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if ($('stopBtn').disabled) { stream.getTracks().forEach(t => t.stop()); return; } // 開始前に終了された
+    const mt = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
+    recorder = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
+    recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.start(1000);
+    if ($('pauseBtn').textContent === '再開') recorder.pause();
+  } catch (e) { recorder = null; alert('音声の保存を開始できませんでした（文字起こしは続けます）。\n' + e.message); }
 }
 function pause() {
-  const paused = $('pauseBtn').textContent === '再開';
-  if (!paused) {
-    if (recorder && recorder.state === 'recording') recorder.pause();
-    stopRecognition(); elapsed = nowSec(); startedAt = 0;
-    $('pauseBtn').textContent = '再開'; $('status').textContent = '一時停止'; $('meter').classList.remove('active');
-  } else {
-    if (recorder && recorder.state === 'paused') recorder.resume();
-    if ($('liveText').checked && SR) startRecognition();
-    startedAt = Date.now(); $('pauseBtn').textContent = '一時停止'; $('status').textContent = '録音中'; $('meter').classList.add('active');
-  }
-  setTime();
+  try {
+    const paused = $('pauseBtn').textContent === '再開';
+    if (!paused) {
+      try { if (recorder && recorder.state === 'recording') recorder.pause(); } catch (e) {}
+      stopRecognition(); elapsed = nowSec(); startedAt = 0;
+      $('pauseBtn').textContent = '再開'; $('status').textContent = '一時停止'; $('meter').classList.remove('active'); srInfo('一時停止中');
+    } else {
+      if ($('liveText').checked && SR) startRecognition();
+      try { if (recorder && recorder.state === 'paused') recorder.resume(); } catch (e) {}
+      startedAt = Date.now(); $('pauseBtn').textContent = '一時停止'; $('status').textContent = '録音中'; $('meter').classList.add('active');
+    }
+    setTime();
+  } catch (e) { alert('一時停止でエラーが起きました：' + e.message); }
+}
+function stopRecorder() {
+  return new Promise(res => {
+    if (!recorder || recorder.state === 'inactive') return res(chunks.length ? new Blob(chunks, { type: (recorder && recorder.mimeType) || 'audio/mp4' }) : null);
+    const done = () => res(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'audio/mp4' }) : null);
+    const timer = setTimeout(done, 3000); // iPhoneで終了通知が来ない場合の保険
+    recorder.onstop = () => { clearTimeout(timer); done(); };
+    try { recorder.stop(); } catch (e) { clearTimeout(timer); done(); }
+  });
 }
 async function stop() {
   elapsed = nowSec(); startedAt = 0;
   stopRecognition(); clearInterval(tick); releaseWake();
-  $('recordBtn').disabled = false; $('pauseBtn').disabled = true; $('stopBtn').disabled = true; $('pauseBtn').textContent = '一時停止';
-  $('saveAudio').disabled = $('liveText').disabled = false;
-  $('status').textContent = '保存中…'; $('status').classList.remove('live'); $('meter').classList.remove('active');
-  let audio = null;
-  if (recorder && recorder.state !== 'inactive') {
-    audio = await new Promise(res => { recorder.onstop = () => res(new Blob(chunks, { type: recorder.mimeType || 'audio/mp4' })); recorder.stop(); });
-  }
-  if (stream) stream.getTracks().forEach(t => t.stop());
-  await new Promise(r => setTimeout(r, 600)); // 認識の最後の結果を待つ
-  if (interim) { lines.push({ t: elapsed, text: interim }); interim = ''; }
-  const transcript = lines.map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
-  const title = $('recordTitle').value.trim() || `録音 ${new Date().toLocaleString('ja-JP')}`;
-  const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, transcript };
-  await put(item);
-  elapsed = 0; setTime(); $('live').classList.add('hidden'); $('liveState').textContent = '';
-  $('status').textContent = '保存済み'; $('recordTitle').value = '';
-  await render(); showDetail(item.id);
+  setRecordingUI(false); $('status').textContent = '保存中…'; srInfo('');
+  try {
+    const audio = await stopRecorder();
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    await new Promise(r => setTimeout(r, 500)); // 認識の最後の結果を待つ
+    if (interim) { lines.push({ t: elapsed, text: interim }); interim = ''; }
+    const transcript = lines.map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
+    const title = $('recordTitle').value.trim() || `録音 ${new Date().toLocaleString('ja-JP')}`;
+    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, transcript };
+    await put(item);
+    elapsed = 0; setTime(); $('live').classList.add('hidden');
+    $('status').textContent = '保存済み'; $('recordTitle').value = '';
+    await render(); showDetail(item.id);
+  } catch (e) { $('status').textContent = '保存エラー'; alert('保存でエラーが起きました：' + e.message); }
 }
 
 /* ---------- 詳細 ---------- */
@@ -246,11 +296,14 @@ $('exportMinutes').onclick = () => download(new Blob([$('minutes').value], { typ
 $('exportText').onclick = async () => { const item = await get(selected); download(new Blob([$('transcript').value], { type: 'text/plain;charset=utf-8' }), `${safe(item.title)}_文字起こし.txt`); };
 $('exportAudio').onclick = async () => { const item = await get(selected); if (item.audio) download(item.audio, `${safe(item.title)}.${extOf(item.audio.type)}`); };
 
+loadPrefs();
+$('saveAudio').onchange = $('liveText').onchange = savePrefs;
 if (!SR) {
-  $('liveText').checked = false; $('liveText').disabled = true;
-  $('srNote').textContent = window.navigator.standalone
-    ? 'ホーム画面から起動すると、iPhoneでは文字起こしが使えない場合があります。Safariで同じURLを開いて使ってください（ホーム画面版とSafari版では保存データが別になります）。'
-    : 'このブラウザは音声認識に対応していません。iPhoneのSafariで開いてください。';
+  $('liveText').disabled = true;
+  $('srNote').textContent = 'このブラウザは音声認識に対応していません。iPhoneのSafariで開いてください。';
+  $('srNote').classList.add('warn');
+} else if (IOS && STANDALONE) {
+  $('srNote').textContent = 'ホーム画面から起動したときは、iPhoneの仕様で文字起こしが動かない場合があります。文字が出ないときはSafariで同じURLを開いて使ってください（ホーム画面版とSafari版では保存データが別になります）。';
   $('srNote').classList.add('warn');
 }
 openDB().then(render).catch(e => alert('ローカルデータベースを開けませんでした: ' + e.message));
