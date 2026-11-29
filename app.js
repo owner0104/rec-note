@@ -480,8 +480,86 @@ const MINUTES_SYSTEM = `あなたはオフィス内装・移転プロジェク�
 ■ 数値・条件メモ
 ・（金額、面積、席数、工期、日程など）`;
 
+/* ---------- 長い音声の切り分け（m4a／mp4のAACを、15分ずつの小さな音声ファイルに分ける） ---------- */
+// 音声全体を一度に読み込まずに済むので、1時間を超える録音でも音量補正ができる。
+// 対応：ボイスメモ（m4a・AAC）とREC NOTEで録った音声（mp4）。ロスレス（ALAC）などは対象外。
+function splitAAC(buf, segSec) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf), N = u8.length;
+  const str = o => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
+  const boxes = (a, b) => { const out = []; let o = a; while (o + 8 <= b) { let size = dv.getUint32(o), hdr = 8; const type = str(o + 4); if (size === 1) { size = Number(dv.getBigUint64(o + 8)); hdr = 16; } else if (size === 0) size = b - o; if (size < hdr || o + size > b) break; out.push({ type, s: o, d: o + hdr, e: o + size }); o += size; } return out; };
+  const find = (list, t) => list.find(x => x.type === t);
+  const kids = bx => boxes(bx.d, bx.e);
+  const top = boxes(0, N), moov = find(top, 'moov'); if (!moov) throw new Error('moovなし');
+  let trak = null, ts = 0, asc = null, trackId = 0;
+  for (const t of kids(moov).filter(x => x.type === 'trak')) {
+    const mdia = find(kids(t), 'mdia'); if (!mdia) continue; const mk = kids(mdia);
+    const hdlr = find(mk, 'hdlr'); if (!hdlr || str(hdlr.d + 8) !== 'soun') continue;
+    const mdhd = find(mk, 'mdhd'); ts = u8[mdhd.d] === 1 ? dv.getUint32(mdhd.d + 20) : dv.getUint32(mdhd.d + 12);
+    const tkhd = find(kids(t), 'tkhd'); trackId = u8[tkhd.d] === 1 ? dv.getUint32(tkhd.d + 20) : dv.getUint32(tkhd.d + 12);
+    trak = find(kids(find(mk, 'minf')), 'stbl'); break;
+  }
+  if (!trak) throw new Error('音声トラックなし');
+  const st = kids(trak), stsd = find(st, 'stsd'), entry = boxes(stsd.d + 8, stsd.e)[0];
+  if (!entry || entry.type !== 'mp4a') throw new Error('AAC以外の形式（' + (entry && entry.type) + '）');
+  const esds = find(boxes(entry.d + 28, entry.e), 'esds'); if (!esds) throw new Error('esdsなし');
+  for (let o = esds.d + 4; o < esds.e - 2; o++) { // DecoderSpecificInfo（tag 5）を探す
+    if (u8[o] === 0x05) { let p = o + 1, len = 0, k = 0; do { len = (len << 7) | (u8[p] & 0x7f); } while (u8[p++] & 0x80 && ++k < 4); if (len >= 2 && p + 2 <= esds.e) { asc = [u8[p], u8[p + 1]]; break; } }
+  }
+  if (!asc) throw new Error('AAC設定なし');
+  let aot = asc[0] >> 3; const freqIdx = ((asc[0] & 7) << 1) | (asc[1] >> 7), ch = (asc[1] >> 3) & 15;
+  if (aot === 5 || aot === 29) aot = 2; // HE-AACはAAC-LCとして扱う
+  if (aot < 1 || aot > 4 || freqIdx > 12) throw new Error('未対応のAAC');
+  // サンプル（AACフレーム）ごとの位置・長さ・時間を集める
+  const off = [], size = [], dur = [];
+  const stsz = find(st, 'stsz');
+  const count = stsz ? dv.getUint32(stsz.d + 8) : 0;
+  if (count > 0) { // 通常のm4a（ボイスメモ）
+    const fixed = dv.getUint32(stsz.d + 4);
+    for (let i = 0; i < count; i++) size.push(fixed || dv.getUint32(stsz.d + 12 + i * 4));
+    const co = find(st, 'stco') || find(st, 'co64'), co64 = co.type === 'co64', nC = dv.getUint32(co.d + 4);
+    const chunkOff = i => co64 ? Number(dv.getBigUint64(co.d + 8 + i * 8)) : dv.getUint32(co.d + 8 + i * 4);
+    const stsc = find(st, 'stsc'), nE = dv.getUint32(stsc.d + 4);
+    let si = 0;
+    for (let e = 0; e < nE; e++) {
+      const first = dv.getUint32(stsc.d + 8 + e * 12) - 1, per = dv.getUint32(stsc.d + 12 + e * 12);
+      const last = e + 1 < nE ? dv.getUint32(stsc.d + 8 + (e + 1) * 12) - 1 : nC;
+      for (let c = first; c < last && si < count; c++) { let o = chunkOff(c); for (let k = 0; k < per && si < count; k++) { off.push(o); o += size[si++]; } }
+    }
+    const stts = find(st, 'stts'), nT = dv.getUint32(stts.d + 4);
+    for (let e = 0; e < nT; e++) { const c = dv.getUint32(stts.d + 8 + e * 8), d = dv.getUint32(stts.d + 12 + e * 8); for (let k = 0; k < c; k++) dur.push(d); }
+  } else { // 断片化mp4（Safariの録音）
+    let defDur = 1024, defSize = 0;
+    const mvex = find(kids(moov), 'mvex'); if (mvex) { const trex = find(kids(mvex), 'trex'); if (trex) { defDur = dv.getUint32(trex.d + 12); defSize = dv.getUint32(trex.d + 16); } }
+    for (const moof of top.filter(x => x.type === 'moof')) {
+      for (const traf of kids(moof).filter(x => x.type === 'traf')) {
+        const tk = kids(traf), tfhd = find(tk, 'tfhd'); const fl = dv.getUint32(tfhd.d) & 0xffffff;
+        if (dv.getUint32(tfhd.d + 4) !== trackId) continue;
+        let p = tfhd.d + 8, base = moof.s, tDur = defDur, tSize = defSize;
+        if (fl & 1) { base = Number(dv.getBigUint64(p)); p += 8; } if (fl & 2) p += 4; if (fl & 8) { tDur = dv.getUint32(p); p += 4; } if (fl & 0x10) { tSize = dv.getUint32(p); p += 4; }
+        for (const trun of tk.filter(x => x.type === 'trun')) {
+          const tf = dv.getUint32(trun.d) & 0xffffff, n = dv.getUint32(trun.d + 4); let q = trun.d + 8, o = base;
+          if (tf & 1) { o = base + dv.getInt32(q); q += 4; } if (tf & 4) q += 4;
+          for (let i = 0; i < n; i++) { let d = tDur, z = tSize; if (tf & 0x100) { d = dv.getUint32(q); q += 4; } if (tf & 0x200) { z = dv.getUint32(q); q += 4; } if (tf & 0x400) q += 4; if (tf & 0x800) q += 4; off.push(o); size.push(z); dur.push(d); o += z; }
+        }
+      }
+    }
+  }
+  if (!off.length) throw new Error('音声データなし');
+  // 区切りごとにADTS（.aac）にまとめる
+  const total = dur.reduce((a, b) => a + b, 0) / ts, segLen = total <= segSec * 1.3 ? total + 1 : segSec;
+  const segs = []; let cur = [], curBytes = 0, t = 0, segStart = 0;
+  const flush = end => { if (!cur.length) return; const out = new Uint8Array(curBytes); let w = 0; for (const [o, z] of cur) { const L = z + 7; out.set([0xFF, 0xF1, ((aot - 1) << 6) | (freqIdx << 2) | (ch >> 2), ((ch & 3) << 6) | (L >> 11), (L >> 3) & 0xFF, ((L & 7) << 5) | 0x1F, 0xFC], w); out.set(u8.subarray(o, o + z), w + 7); w += L; } segs.push({ st: segStart, en: end, blob: new Blob([out], { type: 'audio/aac' }) }); cur = []; curBytes = 0; segStart = end; };
+  for (let i = 0; i < off.length; i++) {
+    if (t - segStart >= segLen) flush(t);
+    if (off[i] + size[i] <= N && size[i] > 0) { cur.push([off[i], size[i]]); curBytes += size[i] + 7; }
+    t += dur[i] / ts;
+  }
+  flush(t);
+  return segs;
+}
+
 /* ---------- 音量の自動補正（小さな声を持ち上げる） ---------- */
-const BOOST_MAX_SEC = 45 * 60; // これより長い音声はiPhoneのメモリ不足を避けるため補正しない
+const BOOST_MAX_SEC = 45 * 60; // 切り分けできない形式の場合、これより長い音声はメモリ不足を避けるため補正しない
 async function decodeTo16kMono(blob) {
   const buf = await blob.arrayBuffer();
   const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
@@ -544,26 +622,31 @@ async function gmTranscribe(opt = {}) {
   try {
     const mime = audioMime(item.audio, item.fileName || '');
     const base = `これはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。小さな声や遠くの声も省略せず書き起こしてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
-    const segs = [];
+    let segs = [];
     if (!dur || dur <= SEG_SEC * 1.3) segs.push([0, dur]);
     else for (let st = 0; st < dur; st += SEG_SEC) segs.push([st, Math.min(dur, st + SEG_SEC)]);
-    // 音量補正：音声をiPhone内で読み込み、小さな声を持ち上げてから区間ごとに送る
-    let boosted = null;
-    if (s.boost !== false && dur > 0 && dur <= BOOST_MAX_SEC) {
-      try {
-        setProgress('小さな声が聞き取りやすいよう、音量を補正しています…');
-        boosted = boostVoice(await decodeTo16kMono(item.audio));
-      } catch (e) { boosted = null; }
+    // 音量補正：小さな声を持ち上げてから区間ごとに送る
+    //  1) 音声ファイルを15分ずつに切り分け、1区間ずつ補正（長時間でもメモリ不足にならない）
+    //  2) 切り分けできない形式で45分以内なら、まるごと読み込んで補正
+    let boosted = null, pieces = null;
+    if (s.boost !== false && dur > 0) {
+      try { setProgress('音声を区間に分けています…'); pieces = splitAAC(await item.audio.arrayBuffer(), SEG_SEC); segs = pieces.map(x => [x.st, Math.min(dur, x.en)]); } catch (e) { pieces = null; }
+      if (!pieces && dur <= BOOST_MAX_SEC) {
+        try { setProgress('小さな声が聞き取りやすいよう、音量を補正しています…'); boosted = boostVoice(await decodeTo16kMono(item.audio)); } catch (e) { boosted = null; }
+      }
     }
+    const boostOn = !!(pieces || boosted);
     let wholePart = null;
     const getPart = async (i, st, en) => {
-      if (boosted) {
+      if (boostOn) {
         const cache = (item.gmSegs || [])[i];
-        if (cache && cache.exp > Date.now()) return { fileData: { mimeType: 'audio/wav', fileUri: cache.uri } };
-        const w = wav16(boosted.subarray(Math.floor(st * 16000), Math.floor((en || boosted.length / 16000) * 16000)));
+        if (cache && cache.exp > Date.now() && cache.n === segs.length) return { fileData: { mimeType: 'audio/wav', fileUri: cache.uri } };
+        setProgress(`小さな声が聞き取りやすいよう、音量を補正しています…（${i + 1}/${segs.length}区間）`);
+        const samples = pieces ? boostVoice(await decodeTo16kMono(pieces[i].blob)) : boosted.subarray(Math.floor(st * 16000), Math.floor((en || boosted.length / 16000) * 16000));
+        const w = wav16(samples);
         if (w.size <= INLINE_MAX) { setProgress('音声を準備しています…'); return { inlineData: { mimeType: 'audio/wav', data: await toBase64(w) } }; }
         const up = await uploadFile(s, w, 'audio/wav');
-        const list = (item.gmSegs || []).slice(); list[i] = { uri: up.uri, exp: Date.now() + 47 * 3600e3 };
+        const list = (item.gmSegs || []).slice(); list[i] = { uri: up.uri, exp: Date.now() + 47 * 3600e3, n: segs.length };
         item = await saveCurrent({ gmSegs: list });
         return { fileData: { mimeType: 'audio/wav', fileUri: up.uri } };
       }
@@ -582,9 +665,9 @@ async function gmTranscribe(opt = {}) {
       const audioPart = await getPart(i, st, en);
       const prev = acc ? '直前の区間は次の内容で終わっています（重複して書かないでください）：\n' + acc.slice(-200) + '\n' : '';
       const prompt = one ? `この音声を最初から最後まで文字起こししてください。\n${base}`
-        : boosted ? `この音声は、録音全体を区切ったうちの${i + 1}番目の部分です。最初から最後まで文字起こししてください。タイムスタンプはこの音声の先頭を[00:00]として書いてください。\n${prev}${base}`
+        : boostOn ? `この音声は、録音全体を区切ったうちの${i + 1}番目の部分です。最初から最後まで文字起こししてください。タイムスタンプはこの音声の先頭を[00:00]として書いてください。\n${prev}${base}`
         : `この音声のうち、${mmss(st)} から ${mmss(en)} までの部分だけを文字起こししてください。それ以外の部分は書かないでください。\nタイムスタンプは音声の先頭からの時刻（例：[${mmss(st)}]）で書いてください。区切りをまたぐ発言は、始まった区間の側に全部書いてください。\n${prev}${base}`;
-      const off = boosted && !one ? st : 0;
+      const off = boostOn && !one ? st : 0;
       const label = one ? '文字起こし中' : `文字起こし中（${i + 1}/${segs.length}区間）`;
       const prefix = acc ? acc + '\n' : '';
       const { text, cut } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, label,
@@ -595,7 +678,7 @@ async function gmTranscribe(opt = {}) {
       $('transcript').value = acc;
       item = await saveCurrent({ transcript: acc, gmPart: { done: en } }); // 区間ごとに保存（途中で止まっても続きから再開できる）
     }
-    boosted = null;
+    boosted = null; pieces = null;
     item = await saveCurrent({ transcript: acc, gmPart: null });
     $('restoreLive').classList.toggle('hidden', !(item.liveTranscript && item.liveTranscript !== acc));
     setProgress(cutAny ? '一部の区間が長すぎて途中で切れた可能性があります。文字起こしを確認してください。' : '文字起こしが完了しました。', cutAny ? 'err' : 'done');
