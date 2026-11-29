@@ -28,6 +28,7 @@
  <label class="fieldlabel" for="apiKey">Gemini APIキー</label><input id="apiKey" type="password" autocomplete="off" placeholder="AIza...">
  <label class="fieldlabel" for="gmModel">モデル</label><input id="gmModel" list="gmList"><datalist id="gmList"><option value="gemini-3.8-flash"><option value="gemini-3.6-flash"><option value="gemini-3.5-flash-lite"></datalist>
  <label class="fieldlabel" for="glossary">用語集（Geminiの文字起こしで優先して聞き取る言葉。お客様の社名・担当者名・案件名を追記すると精度が上がります）</label><textarea id="glossary" rows="8"></textarea>
+ <label class="checkline"><input type="checkbox" id="boost" checked> 小さな声を大きくしてから文字起こしする（音量の自動補正・45分以内の音声）</label>
  <label class="fieldlabel" for="fixes">置き換え辞書（「誤→正」を1行ずつ。録音中の文字起こしとGeminiの結果の両方を自動で直します）</label><textarea id="fixes" rows="8"></textarea>
  <div class="row"><button id="saveSettings" class="primary">設定を保存</button><button id="resetGlossary">初期値に戻す</button><button id="clearKey">キーを削除</button></div>
  <p class="hint">APIキーはこのiPhoneのブラウザ内だけに保存されます。AIを使うと、音声と文字起こしがGoogleに送信されます。無料枠では、送った内容がGoogleのサービス改善に使われる場合があります。機密性の高い会議は、社内ルールを確認してから使ってください。</p>

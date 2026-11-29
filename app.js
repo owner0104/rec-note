@@ -134,7 +134,7 @@ function start() {
 }
 async function startAudio() {
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { autoGainControl: true, echoCancellation: true, noiseSuppression: false } }); // 小さな声を消さないよう雑音除去はオフ、自動音量はオン
     if ($('stopBtn').disabled) { stream.getTracks().forEach(t => t.stop()); return; } // 開始前に終了された
     const mt = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t));
     recorder = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
@@ -424,6 +424,7 @@ const TRANSCRIBE_SYSTEM = `あなたは日本語の会議・商談音声の文�
 - 話された内容を、省略や要約をせずに最初から最後まで書き起こす。
 - 「えー」「あのー」などのつなぎ言葉と言い直しは取り除き、読みやすい文に整える。意味は変えない。
 - 話者が替わるたびに改行し、行頭に [分:秒] と「話者A：」「話者B：」を付ける。名前が会話から分かる場合は名前を使う。
+- 遠くの席の声、小さな声、つぶやき、相づち以外の短い発言も省略しない。音量が小さくても、聞き取れる範囲はすべて書き起こす。
 - 聞き取れない箇所は「（聞き取れず）」、自信のない語は「（要確認）」を付ける。
 - 句読点を付ける。数字・金額・日付は算用数字で書く。
 - 文字起こし以外の説明や前置きは書かない。`;
@@ -458,6 +459,53 @@ const MINUTES_SYSTEM = `あなたはオフィス内装・移転プロジェク�
 ■ 数値・条件メモ
 ・（金額、面積、席数、工期、日程など）`;
 
+/* ---------- 音量の自動補正（小さな声を持ち上げる） ---------- */
+const BOOST_MAX_SEC = 45 * 60; // これより長い音声はiPhoneのメモリ不足を避けるため補正しない
+async function decodeTo16kMono(blob) {
+  const buf = await blob.arrayBuffer();
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  const ctx = new Ctx(1, 16000, 16000);
+  const ab = await new Promise((res, rej) => { const p = ctx.decodeAudioData(buf, res, rej); if (p && p.then) p.then(res, rej); });
+  if (ab.numberOfChannels === 1) return ab.getChannelData(0);
+  const L = ab.getChannelData(0), R = ab.getChannelData(1), m = new Float32Array(L.length);
+  for (let i = 0; i < L.length; i++) m[i] = (L[i] + R[i]) / 2;
+  return m;
+}
+// 0.4秒ごとの音量を測り、小さい区間ほど大きく増幅（最大20倍）。無音は増幅しすぎない。最後に音割れ防止。
+function boostVoice(x) {
+  const W = 6400, n = Math.ceil(x.length / W), g = new Float32Array(n), TARGET = 0.08, FLOOR = 0.0015, MAXG = 20;
+  for (let w = 0; w < n; w++) {
+    let sum = 0; const a = w * W, b = Math.min(x.length, a + W);
+    for (let i = a; i < b; i++) sum += x[i] * x[i];
+    const rms = Math.sqrt(sum / Math.max(1, b - a));
+    g[w] = rms < FLOOR ? Math.min(4, TARGET / Math.max(rms, 1e-5)) : Math.max(1, Math.min(MAXG, TARGET / rms));
+  }
+  for (let w = 1; w < n; w++) g[w] = Math.min(g[w], g[w - 1] * 1.6 + 0.2); // 急に大きくならないよう、なめらかに
+  for (let w = n - 2; w >= 0; w--) g[w] = Math.min(g[w], g[w + 1] * 1.6 + 0.2);
+  const y = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    const pos = i / W - 0.5, w0 = Math.max(0, Math.floor(pos)), w1 = Math.min(n - 1, w0 + 1), f = Math.min(1, Math.max(0, pos - w0));
+    let v = x[i] * (g[w0] * (1 - f) + g[w1] * f);
+    if (v > 0.8 || v < -0.8) v = Math.sign(v) * (0.8 + 0.2 * Math.tanh((Math.abs(v) - 0.8) / 0.2));
+    y[i] = v;
+  }
+  return y;
+}
+function wav16(samples, rate = 16000) {
+  const b = new ArrayBuffer(44 + samples.length * 2), v = new DataView(b);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, samples.length * 2, true);
+  for (let i = 0, o = 44; i < samples.length; i++, o += 2) { const x = Math.max(-1, Math.min(1, samples[i])); v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  return new Blob([b], { type: 'audio/wav' });
+}
+// 区間内の相対タイムスタンプ [mm:ss] を、録音全体の時刻にずらす
+function shiftStamps(t, off) {
+  if (!off) return t;
+  return t.replace(/\[(?:(\d+):)?(\d{1,3}):(\d{2})\]/g, (_, h, m, s2) => `[${mmss((+(h || 0)) * 3600 + (+m) * 60 + (+s2) + off)}]`);
+}
+
 const SEG_SEC = 15 * 60; // 長い音声は15分ずつ区切って文字起こし（通信切れに強く、区切りごとに保存）
 let aiRunning = false;
 async function gmTranscribe() {
@@ -473,38 +521,59 @@ async function gmTranscribe() {
   lockAI(true); aiRunning = true; lockScreenAwake();
   try {
     const mime = audioMime(item.audio, item.fileName || '');
-    let audioPart;
-    if (item.audio.size <= INLINE_MAX) {
-      setProgress('音声を準備しています…');
-      audioPart = { inlineData: { mimeType: mime, data: await toBase64(item.audio) } };
-    } else {
-      setProgress(`音声をアップロードしています…（${(item.audio.size / 1048576).toFixed(0)}MB）`);
-      let f = item.gmFile && item.gmFile.exp > Date.now() ? item.gmFile : null; // 再実行時はアップロード済みの音声を使い回す（Google側に48時間保存）
-      if (!f) { const up = await uploadFile(s, item.audio, mime); f = { uri: up.uri, mimeType: up.mimeType || mime, exp: Date.now() + 47 * 3600e3 }; await saveCurrent({ gmFile: f }); }
-      else setProgress('アップロード済みの音声を使います…');
-      audioPart = { fileData: { mimeType: f.mimeType, fileUri: f.uri } };
-    }
-    const base = `これはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
+    const base = `これはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。小さな声や遠くの声も省略せず書き起こしてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
     const segs = [];
     if (!dur || dur <= SEG_SEC * 1.3) segs.push([0, dur]);
     else for (let st = 0; st < dur; st += SEG_SEC) segs.push([st, Math.min(dur, st + SEG_SEC)]);
+    // 音量補正：音声をiPhone内で読み込み、小さな声を持ち上げてから区間ごとに送る
+    let boosted = null;
+    if (s.boost !== false && dur > 0 && dur <= BOOST_MAX_SEC) {
+      try {
+        setProgress('小さな声が聞き取りやすいよう、音量を補正しています…');
+        boosted = boostVoice(await decodeTo16kMono(item.audio));
+      } catch (e) { boosted = null; }
+    }
+    let wholePart = null;
+    const getPart = async (i, st, en) => {
+      if (boosted) {
+        const cache = (item.gmSegs || [])[i];
+        if (cache && cache.exp > Date.now()) return { fileData: { mimeType: 'audio/wav', fileUri: cache.uri } };
+        const w = wav16(boosted.subarray(Math.floor(st * 16000), Math.floor((en || boosted.length / 16000) * 16000)));
+        if (w.size <= INLINE_MAX) { setProgress('音声を準備しています…'); return { inlineData: { mimeType: 'audio/wav', data: await toBase64(w) } }; }
+        const up = await uploadFile(s, w, 'audio/wav');
+        const list = (item.gmSegs || []).slice(); list[i] = { uri: up.uri, exp: Date.now() + 47 * 3600e3 };
+        item = await saveCurrent({ gmSegs: list });
+        return { fileData: { mimeType: 'audio/wav', fileUri: up.uri } };
+      }
+      if (wholePart) return wholePart;
+      const mime = audioMime(item.audio, item.fileName || '');
+      if (item.audio.size <= INLINE_MAX) { setProgress('音声を準備しています…'); return wholePart = { inlineData: { mimeType: mime, data: await toBase64(item.audio) } }; }
+      let f = item.gmFile && item.gmFile.exp > Date.now() ? item.gmFile : null; // 再実行時はアップロード済みの音声を使い回す（Google側に48時間保存）
+      if (!f) { const up = await uploadFile(s, item.audio, mime); f = { uri: up.uri, mimeType: up.mimeType || mime, exp: Date.now() + 47 * 3600e3 }; item = await saveCurrent({ gmFile: f }); }
+      return wholePart = { fileData: { mimeType: f.mimeType, fileUri: f.uri } };
+    };
     let cutAny = false;
     for (let i = 0; i < segs.length; i++) {
       const [st, en] = segs[i];
-      if (en <= startSec) continue;
+      if (en && en <= startSec) continue;
       const one = segs.length === 1;
+      const audioPart = await getPart(i, st, en);
+      const prev = acc ? '直前の区間は次の内容で終わっています（重複して書かないでください）：\n' + acc.slice(-200) + '\n' : '';
       const prompt = one ? `この音声を最初から最後まで文字起こししてください。\n${base}`
-        : `この音声のうち、${mmss(st)} から ${mmss(en)} までの部分だけを文字起こししてください。それ以外の部分は書かないでください。\nタイムスタンプは音声の先頭からの時刻（例：[${mmss(st)}]）で書いてください。区切りをまたぐ発言は、始まった区間の側に全部書いてください。\n${acc ? '直前の区間は次の内容で終わっています（重複して書かないでください）：\n' + acc.slice(-200) + '\n' : ''}${base}`;
+        : boosted ? `この音声は、録音全体を区切ったうちの${i + 1}番目の部分です。最初から最後まで文字起こししてください。タイムスタンプはこの音声の先頭を[00:00]として書いてください。\n${prev}${base}`
+        : `この音声のうち、${mmss(st)} から ${mmss(en)} までの部分だけを文字起こししてください。それ以外の部分は書かないでください。\nタイムスタンプは音声の先頭からの時刻（例：[${mmss(st)}]）で書いてください。区切りをまたぐ発言は、始まった区間の側に全部書いてください。\n${prev}${base}`;
+      const off = boosted && !one ? st : 0;
       const label = one ? '文字起こし中' : `文字起こし中（${i + 1}/${segs.length}区間）`;
       const prefix = acc ? acc + '\n' : '';
       const { text, cut } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, label,
-        t => { $('transcript').value = prefix + t; $('transcript').scrollTop = $('transcript').scrollHeight; },
-        t => dur ? Math.min(99, Math.max(st, Math.min(en, lastStamp(t) || st)) / dur * 100) : null);
+        t => { $('transcript').value = prefix + shiftStamps(t, off); $('transcript').scrollTop = $('transcript').scrollHeight; },
+        t => dur ? Math.min(99, Math.max(st, Math.min(en, (lastStamp(t) + off) || st)) / dur * 100) : null);
       cutAny = cutAny || cut;
-      acc = prefix + applyFixes(text);
+      acc = prefix + applyFixes(shiftStamps(text, off));
       $('transcript').value = acc;
       item = await saveCurrent({ transcript: acc, gmPart: { done: en } }); // 区間ごとに保存（途中で止まっても続きから再開できる）
     }
+    boosted = null;
     await saveCurrent({ transcript: acc, gmPart: null });
     setProgress(cutAny ? '一部の区間が長すぎて途中で切れた可能性があります。文字起こしを確認してください。' : '文字起こしが完了しました。', cutAny ? 'err' : 'done');
     return true;
@@ -544,7 +613,7 @@ async function importAudio(file) {
   await put(item); await render(); await showDetail(item.id);
   setProgress('読み込みました。「Geminiで文字起こし＋議事録を作成」を押してください。', 'done');
 }
-function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('fixes').value = s.fixes; loadFixes(); $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
+function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('fixes').value = s.fixes; $('boost').checked = s.boost !== false; loadFixes(); $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
 
 /* ---------- Claudeアプリで清書する用のコピー ---------- */
 async function copyForClaude() {
@@ -587,7 +656,7 @@ loadPrefs();
 fillSettings();
 $('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
 $('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
-$('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim(), fixes: $('fixes').value.trim() }); fillSettings(); alert('設定を保存しました。'); };
+$('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim(), fixes: $('fixes').value.trim(), boost: $('boost').checked }); fillSettings(); alert('設定を保存しました。'); };
 $('clearKey').onclick = () => { if (!confirm('APIキーをこの端末から削除しますか？')) return; const s = gmSettings(); s.apiKey = ''; gmSave(s); fillSettings(); };
 $('resetGlossary').onclick = () => { if (confirm('用語集と置き換え辞書を初期値に戻しますか？（追加した語は消えます）')) { $('glossary').value = DEFAULT_GLOSSARY; $('fixes').value = DEFAULT_FIXES; } };
 $('fixNow').onclick = async () => { loadFixes(); const before = $('transcript').value, after = applyFixes(before); if (before === after) return alert('置き換える語は見つかりませんでした。'); $('transcript').value = after; await saveCurrent({ transcript: after }); alert('辞書で修正して保存しました。'); };
