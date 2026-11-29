@@ -21,3 +21,4 @@ html,body{overflow-x:hidden}*{min-width:0}.fixrow input{min-width:0;width:0}
 .pbar{height:8px;border-radius:8px;background:#0b1422;border:1px solid #2a3c53;overflow:hidden;margin:12px 0 0;position:relative}.pbar i{display:block;height:100%;width:0;background:var(--accent);border-radius:8px;transition:width .4s}
 .pbar.indet i{width:35%!important;position:absolute;animation:indet 1.4s ease-in-out infinite}@keyframes indet{0%{left:-35%}100%{left:100%}}
 .checkline{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#b6c4d5;margin:14px 0 4px;line-height:1.5}.checkline input{width:auto;margin-top:3px;accent-color:var(--accent)}
+.opts{flex-wrap:wrap;row-gap:8px}.linkbtn{background:none;border:0;color:var(--blue);font-size:12px;padding:0 0 10px;text-decoration:underline;width:100%;text-align:left}

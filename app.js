@@ -87,7 +87,7 @@ function makeRec() {
     srGotResult = false;
     if (srFails >= 6) { recActive = false; srInfo($('liveState').classList.contains('warn') ? $('liveState').textContent + '（文字起こしを停止しました）' : '文字起こしが開始できませんでした。「音声を保存」をオフにするか、Safariで開いて試してください', true); return; }
     const wait = Math.min(300 * 2 ** Math.max(0, srFails - 1), 4000);
-    clearTimeout(srTimer); srTimer = setTimeout(() => { if (recActive) { try { r.start(); } catch (e) {} } }, wait);
+    clearTimeout(srTimer); srTimer = setTimeout(() => { if (recActive) { try { boostTrack ? r.start(boostTrack) : r.start(); } catch (e) { try { r.start(); } catch (e2) {} } } }, wait); // 再開時は音量を持ち上げた音を渡す（iOSが対応していれば有効）
   };
   return r;
 }
@@ -104,11 +104,11 @@ function stopRecognition() { recActive = false; clearTimeout(srTimer); try { rec
 async function lockScreenAwake() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
 function releaseWake() { try { wakeLock && wakeLock.release().catch(() => {}); } catch (e) {} wakeLock = null; }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && ($('stopBtn').disabled === false || aiRunning)) lockScreenAwake(); });
-function savePrefs() { try { localStorage.setItem('rec-note-mode', JSON.stringify({ a: $('saveAudio').checked, t: $('liveText').checked })); } catch (e) {} }
+function savePrefs() { try { localStorage.setItem('rec-note-mode', JSON.stringify({ a: $('saveAudio').checked, t: $('liveText').checked, g: $('autoGemini').checked })); } catch (e) {} }
 function loadPrefs() {
   let p = null; try { p = JSON.parse(localStorage.getItem('rec-note-mode')); } catch (e) {}
     if (!p) p = { a: true, t: !!SR };
-  $('saveAudio').checked = p.a; $('liveText').checked = p.t && !!SR;
+  $('saveAudio').checked = p.a; $('liveText').checked = p.t && !!SR; $('autoGemini').checked = p.g !== false;
 }
 function setRecordingUI(on) {
   $('recordBtn').disabled = on; $('pauseBtn').disabled = !on; $('stopBtn').disabled = !on;
@@ -117,11 +117,27 @@ function setRecordingUI(on) {
   if (!on) $('pauseBtn').textContent = '一時停止';
 }
 
+let boostCtx = null, boostTrack = null;
+// 録音中の音声認識に渡す「小さな声を持ち上げた音」を作る（コンプレッサー＋増幅）
+function buildLiveBoost(stream) {
+  try {
+    if (!boostCtx) return;
+    const src = boostCtx.createMediaStreamSource(stream);
+    const comp = boostCtx.createDynamicsCompressor();
+    comp.threshold.value = -50; comp.knee.value = 30; comp.ratio.value = 12; comp.attack.value = 0.003; comp.release.value = 0.25;
+    const gain = boostCtx.createGain(); gain.gain.value = 4;
+    const dest = boostCtx.createMediaStreamDestination();
+    src.connect(comp); comp.connect(gain); gain.connect(dest);
+    boostTrack = dest.stream.getAudioTracks()[0] || null;
+  } catch (e) { boostTrack = null; }
+}
+function closeLiveBoost() { try { boostCtx && boostCtx.close(); } catch (e) {} boostCtx = null; boostTrack = null; }
 function start() {
   const wantAudio = $('saveAudio').checked, wantText = $('liveText').checked && !!SR;
   if (!wantAudio && !wantText) { alert('「音声を保存」か「同時に文字起こし」のどちらかをオンにしてください。'); return; }
   lines = []; interim = ''; elapsed = 0; recorder = null; stream = null; chunks = []; audioFrom = 0;
   // 1) 文字起こしはタップ直後に開始（iPhoneはタップ操作の中でないと開始できない）
+  try { const AC = window.AudioContext || window.webkitAudioContext; boostCtx = new AC(); boostCtx.resume && boostCtx.resume(); } catch (e) { boostCtx = null; }
   if (wantText) startRecognition(); else srInfo('');
   // 2) 画面を録音中にする（ここで先に切り替え、ボタンが必ず効くようにする）
   startedAt = Date.now();
@@ -140,6 +156,7 @@ async function startAudio() {
     recorder = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
     recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
     recorder.start(1000);
+    buildLiveBoost(stream);
     if ($('pauseBtn').textContent === '再開') recorder.pause();
   } catch (e) { recorder = null; alert('音声の保存を開始できませんでした（文字起こしは続けます）。\n' + e.message); }
 }
@@ -169,7 +186,7 @@ function stopRecorder() {
 }
 async function stop() {
   elapsed = nowSec(); startedAt = 0;
-  stopRecognition(); clearInterval(tick); releaseWake();
+  stopRecognition(); clearInterval(tick); releaseWake(); closeLiveBoost();
   setRecordingUI(false); $('status').textContent = '保存中…'; srInfo('');
   try {
     const audio = await stopRecorder();
@@ -178,11 +195,14 @@ async function stop() {
     if (interim) { lines.push({ t: elapsed, text: interim }); interim = ''; }
     const transcript = lines.map(l => `[${mmss(l.t)}] ${l.text}`).join('\n');
     const title = $('recordTitle').value.trim() || `録音 ${new Date().toLocaleString('ja-JP')}`;
-    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, transcript };
+    closeLiveBoost();
+    const item = { id: crypto.randomUUID(), title, created: Date.now(), duration: Math.round(elapsed), audio, audioFrom: audio ? Math.round(audioFrom) : 0, liveTranscript: transcript, transcript };
     await put(item);
     elapsed = 0; setTime(); $('live').classList.add('hidden');
     $('status').textContent = '保存済み'; $('recordTitle').value = '';
-    await render(); showDetail(item.id);
+    await render(); await showDetail(item.id);
+    // 録音後にGeminiで小さな声まで拾い直す（APIキー登録済み・音声あり・設定オンのとき）
+    if (audio && !item.audioFrom && $('autoGemini').checked && gmSettings().apiKey) gmTranscribe({ auto: true });
   } catch (e) { $('status').textContent = '保存エラー'; alert('保存でエラーが起きました：' + e.message); }
 }
 
@@ -195,6 +215,7 @@ async function showDetail(id) {
   if (item.audio) { $('player').src = URL.createObjectURL(item.audio); $('player').classList.remove('hidden'); $('exportAudio').disabled = false; }
   else { $('player').removeAttribute('src'); $('player').classList.add('hidden'); $('exportAudio').disabled = true; }
   $('audioNote').textContent = item.audio ? (item.audioFrom ? `※音声は録音開始から ${mmss(item.audioFrom)} の時点から保存されています（文字起こしの時刻とずれます）。` : '') : '音声は保存されていません（文字起こしのみ）。';
+  $('restoreLive').classList.toggle('hidden', !(item.liveTranscript && item.liveTranscript !== item.transcript));
   setProgress('', 'done'); $('gmTranscribe').disabled = $('gmAll').disabled = !item.audio;
   $('detail').classList.remove('hidden'); $('detail').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -508,14 +529,15 @@ function shiftStamps(t, off) {
 
 const SEG_SEC = 15 * 60; // 長い音声は15分ずつ区切って文字起こし（通信切れに強く、区切りごとに保存）
 let aiRunning = false;
-async function gmTranscribe() {
+async function gmTranscribe(opt = {}) {
   const s = needKey(); if (!s) return false;
   let item = await get(selected);
   if (!item.audio) { alert('この記録には音声がありません。'); return false; }
   const dur = item.duration || 0;
   // 前回が途中で止まっていたら、続きから再開できる
   let startSec = 0, acc = '';
-  if (item.gmPart && item.gmPart.done > 0 && item.gmPart.done < dur && item.transcript && confirm(`前回は ${mmss(item.gmPart.done)} まで文字起こし済みです。続きから再開しますか？\n（「キャンセル」で最初からやり直します）`)) {
+  if (opt.auto) { setProgress('録音を保存しました。小さな声も拾えるよう、Geminiで文字起こしし直します…'); }
+  else if (item.gmPart && item.gmPart.done > 0 && item.gmPart.done < dur && item.transcript && confirm(`前回は ${mmss(item.gmPart.done)} まで文字起こし済みです。続きから再開しますか？\n（「キャンセル」で最初からやり直します）`)) {
     startSec = item.gmPart.done; acc = item.transcript;
   } else if ($('transcript').value.trim() && !confirm('今の文字起こしを、Geminiの文字起こしで置き換えます。よろしいですか？')) return false;
   lockAI(true); aiRunning = true; lockScreenAwake();
@@ -574,7 +596,8 @@ async function gmTranscribe() {
       item = await saveCurrent({ transcript: acc, gmPart: { done: en } }); // 区間ごとに保存（途中で止まっても続きから再開できる）
     }
     boosted = null;
-    await saveCurrent({ transcript: acc, gmPart: null });
+    item = await saveCurrent({ transcript: acc, gmPart: null });
+    $('restoreLive').classList.toggle('hidden', !(item.liveTranscript && item.liveTranscript !== acc));
     setProgress(cutAny ? '一部の区間が長すぎて途中で切れた可能性があります。文字起こしを確認してください。' : '文字起こしが完了しました。', cutAny ? 'err' : 'done');
     return true;
   } catch (e) {
@@ -613,7 +636,7 @@ async function importAudio(file) {
   await put(item); await render(); await showDetail(item.id);
   setProgress('読み込みました。「Geminiで文字起こし＋議事録を作成」を押してください。', 'done');
 }
-function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('fixes').value = s.fixes; $('boost').checked = s.boost !== false; loadFixes(); $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; }
+function fillSettings() { const s = gmSettings(); $('apiKey').value = s.apiKey; $('gmModel').value = s.model; $('glossary').value = s.glossary; $('fixes').value = s.fixes; $('boost').checked = s.boost !== false; loadFixes(); $('keyState').textContent = s.apiKey ? '登録済み' : '未登録'; $('autoGeminiWrap').classList.toggle('hidden', !s.apiKey); }
 
 /* ---------- Claudeアプリで清書する用のコピー ---------- */
 async function copyForClaude() {
@@ -655,6 +678,7 @@ $('exportAudio').onclick = async () => { const item = await get(selected); if (i
 loadPrefs();
 fillSettings();
 $('importAudio').onchange = e => { importAudio(e.target.files[0]); e.target.value = ''; };
+$('restoreLive').onclick = async () => { const it = await get(selected); if (!confirm('録音中の文字起こし（iPhone標準）に戻しますか？今の文字起こしは消えます。')) return; $('transcript').value = it.liveTranscript; await saveCurrent({ transcript: it.liveTranscript }); $('restoreLive').classList.add('hidden'); };
 $('gmAll').onclick = gmAll; $('gmTranscribe').onclick = gmTranscribe; $('gmMinutes').onclick = gmMinutes;
 $('saveSettings').onclick = () => { gmSave({ apiKey: $('apiKey').value.trim(), model: $('gmModel').value.trim() || 'gemini-3.8-flash', glossary: $('glossary').value.trim(), fixes: $('fixes').value.trim(), boost: $('boost').checked }); fillSettings(); alert('設定を保存しました。'); };
 $('clearKey').onclick = () => { if (!confirm('APIキーをこの端末から削除しますか？')) return; const s = gmSettings(); s.apiKey = ''; gmSave(s); fillSettings(); };
@@ -680,6 +704,7 @@ $('saveAudio').onchange = () => {
   } else if (recorder && recorder.state === 'recording') { try { recorder.pause(); } catch (e) {} }
 };
 // 録音の途中で「同時に文字起こし」をオン・オフ
+$('autoGemini').onchange = savePrefs;
 $('liveText').onchange = () => {
   savePrefs();
   if (!isRecording() || isPaused()) return;
