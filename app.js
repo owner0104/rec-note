@@ -294,7 +294,15 @@ const GM_BASE = 'https://generativelanguage.googleapis.com';
 const INLINE_MAX = 14 * 1024 * 1024; // これより大きい音声はFiles APIでアップロード
 function gmSettings() { let s = {}; try { s = JSON.parse(localStorage.getItem(GM_KEY) || '{}'); } catch (e) {} if (!s.glossary || s.glossary.startsWith('オフィス移転、内装工事、レイアウト')) s.glossary = DEFAULT_GLOSSARY; if (s.fixes == null) s.fixes = DEFAULT_FIXES; return Object.assign({ apiKey: '', model: 'gemini-3.8-flash' }, s); }
 function gmSave(s) { try { localStorage.setItem(GM_KEY, JSON.stringify(s)); } catch (e) {} }
-function setProgress(msg, mode = 'busy') { const p = $('aiProgress'); p.textContent = msg; p.className = 'progress' + (msg ? '' : ' hidden') + (mode === 'busy' ? ' busy' : mode === 'err' ? ' err' : ''); }
+function setProgress(msg, mode = 'busy', pct = null) {
+  const p = $('aiProgress'); p.textContent = msg; p.className = 'progress' + (msg ? '' : ' hidden') + (mode === 'busy' ? ' busy' : mode === 'err' ? ' err' : '');
+  const bar = $('aiBar'), show = msg && mode === 'busy';
+  bar.classList.toggle('hidden', !show); bar.classList.toggle('indet', show && pct == null);
+  bar.firstElementChild.style.width = (pct == null ? 0 : Math.max(2, Math.min(100, pct))) + '%';
+}
+// 文字起こしに含まれる最後の時刻 [mm:ss] / [h:mm:ss] から、音声のどこまで進んだかを出す
+function lastStamp(t) { let max = 0; for (const m of t.matchAll(/\[(?:(\d+):)?(\d{1,3}):(\d{2})\]/g)) { const sec = (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]); if (sec > max) max = sec; } return max; }
+function fmtElapsed(ms) { const sec = Math.floor(ms / 1000); return `${Math.floor(sec / 60)}分${String(sec % 60).padStart(2, '0')}秒`; }
 function lockAI(on) { ['gmAll', 'gmTranscribe', 'gmMinutes'].forEach(id => $(id).disabled = on); }
 function needKey() { const s = gmSettings(); if (!s.apiKey) { alert('先に「Gemini設定」でAPIキーを登録してください。'); $('settingsBox').open = true; $('settings').scrollIntoView({ behavior: 'smooth' }); return null; } return s; }
 function audioMime(blob, name = '') {
@@ -327,11 +335,18 @@ async function uploadFile(s, blob, mime) {
   if (!start.ok) throw await gmError(start);
   const url = start.headers.get('x-goog-upload-url');
   if (!url) throw new Error('アップロード先を取得できませんでした。音声を短く分けて（14MB以下）試してください。');
-  const up = await fetch(url, { method: 'POST', headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' }, body: blob });
-  if (!up.ok) throw await gmError(up);
-  let file = (await up.json()).file;
+  const upText = await new Promise((res, rej) => {
+    const x = new XMLHttpRequest(); x.open('POST', url);
+    x.setRequestHeader('X-Goog-Upload-Offset', '0'); x.setRequestHeader('X-Goog-Upload-Command', 'upload, finalize');
+    x.upload.onprogress = e => { if (e.lengthComputable) { const pc = e.loaded / e.total * 100; setProgress(`音声をアップロード中… ${Math.floor(pc)}%（${(blob.size / 1048576).toFixed(0)}MB）`, 'busy', pc); } };
+    x.onload = () => x.status >= 200 && x.status < 300 ? res(x.responseText) : rej(Object.assign(new Error('アップロードに失敗しました（' + x.status + '）。'), { status: x.status }));
+    x.onerror = () => rej(Object.assign(new Error('アップロード中に通信が切れました。電波の良い場所でもう一度試してください。'), { status: 0 }));
+    x.send(blob);
+  });
+  let file = JSON.parse(upText).file;
   for (let i = 0; i < 60 && file.state && file.state !== 'ACTIVE'; i++) { // 音声の処理完了を待つ
     if (file.state === 'FAILED') throw new Error('Gemini側で音声の処理に失敗しました。');
+    setProgress('Google側で音声を準備しています…', 'busy');
     await new Promise(r => setTimeout(r, 3000));
     const g = await fetch(`${GM_BASE}/v1beta/${file.name}`, { headers: { 'x-goog-api-key': s.apiKey } });
     if (!g.ok) throw await gmError(g);
@@ -343,7 +358,7 @@ const FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-fla
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const gmBusy = {}; // 混雑・上限だったモデルは15分間あと回しにする
 // 混雑（503/500）は同じモデルで最大3回、間隔を空けて再試行。それでもだめなら、または回数上限（429）・モデルなし（404）なら次のモデルへ。
-async function gmGenerateRetry(s, parts, system, label, onText) {
+async function gmGenerateRetry(s, parts, system, label, onText, pctOf) {
   const all = [s.model, ...FALLBACK_MODELS].filter((m, i, a) => m && a.indexOf(m) === i);
   const models = [...all.filter(m => !(gmBusy[m] > Date.now())), ...all.filter(m => gmBusy[m] > Date.now())];
   let last;
@@ -354,8 +369,16 @@ async function gmGenerateRetry(s, parts, system, label, onText) {
         for (let left = waits[k] / 1000; left > 0; left--) { setProgress(`Geminiが混雑中のため、${left}秒後にもう一度試します…（${models[mi]}・${k + 1}/3回目）`); await sleep(1000); }
       }
       try {
-        setProgress(`${label}（${models[mi]}）`);
-        const out = await gmGenerate(Object.assign({}, s, { model: models[mi] }), parts, system, t => { if (onText) onText(t); setProgress(`${label} ${t.length.toLocaleString()}文字`); });
+        const t0 = Date.now(); let got = '';
+        const show = () => {
+          const pc = got && pctOf ? pctOf(got) : null;
+          const head = got ? (pc != null ? `${label} ${Math.floor(pc)}%` : `${label} ${got.length.toLocaleString()}文字`) : `${label} 音声を解析中…`;
+          setProgress(`${head}（経過 ${fmtElapsed(Date.now() - t0)}・${models[mi]}）`, 'busy', pc);
+        };
+        show(); const tick = setInterval(show, 1000);
+        let out;
+        try { out = await gmGenerate(Object.assign({}, s, { model: models[mi] }), parts, system, t => { got = t; if (onText) onText(t); show(); }); }
+        finally { clearInterval(tick); }
         return Object.assign(out, { model: models[mi] });
       } catch (e) {
         last = e;
@@ -453,9 +476,8 @@ async function gmTranscribe() {
       else setProgress('アップロード済みの音声を使います…');
       audioPart = { fileData: { mimeType: f.mimeType, fileUri: f.uri } };
     }
-    setProgress('Geminiが文字起こし中です…（1時間の音声で数分かかります）');
     const prompt = `この音声を文字起こししてください。\nこれはオフィスデザイン・内装工事・オフィス移転・建築に関する打合せ（お客様との商談、社内会議、業者との打合せ）です。似た音の一般語より、下の業界用語を優先して聞き取ってください。英字略語（OA、LGS、PB、ABWなど）は英字で書いてください。\n用語集（表記の参考）：\n${s.glossary || 'なし'}\n参加者メモ：${$('speakerMap').value.trim() || 'なし'}`;
-    const { text, cut, model } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, 'Geminiが文字起こし中です…（1時間の音声で数分かかります）', t => { $('transcript').value = t; });
+    const { text, cut, model } = await gmGenerateRetry(s, [audioPart, { text: prompt }], TRANSCRIBE_SYSTEM, '文字起こし中', t => { $('transcript').value = t; $('transcript').scrollTop = $('transcript').scrollHeight; }, t => item.duration ? Math.min(99, lastStamp(t) / item.duration * 100) : null);
     if (!text) throw new Error('文字起こしが空でした。音声に声が入っているか確認してください。');
     const fixed = applyFixes(text);
     $('transcript').value = fixed;
@@ -474,7 +496,7 @@ async function gmMinutes() {
   try {
     const item = await get(selected);
     const user = `件名：${item.title}\n日時：${new Date(item.created).toLocaleString('ja-JP')}\n参加者メモ：${$('speakerMap').value.trim() || '未設定'}\n\n文字起こし：\n${text}`;
-    const { text: out } = await gmGenerateRetry(s, [{ text: user }], MINUTES_SYSTEM, 'Geminiが議事録を作成中です…', t => { $('minutes').value = t; });
+    const { text: out } = await gmGenerateRetry(s, [{ text: user }], MINUTES_SYSTEM, '議事録を作成中', t => { $('minutes').value = t; });
     $('minutes').value = out;
     await saveCurrent({ transcript: $('transcript').value, speakerMap: $('speakerMap').value, minutes: out });
     setProgress('議事録が完成しました。金額・日付・固有名詞を確認してから共有してください。', 'done');
